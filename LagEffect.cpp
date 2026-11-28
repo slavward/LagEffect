@@ -8216,6 +8216,7 @@ static void StkRefresh(const RECT* also)        // pictures on top changed: re-c
 #define TIMER_VST      44                      // plugins: only runs while Plugins is on in Settings > Features
 #define TIMER_SCROLLFIT 45                     // (1.90.0, New) the window was resized: which boxes fit, again
 #define TIMER_DLNOTE   46                      // (2.2.0) take away the notification's own tray icon after a while
+#define TIMER_VOICEPROG 47                     // (2.2.1) a voice installing: its bar and time (it rode on TIMER_CLEANUP, which stops itself)
 #define TIMER_CLAP0    200                     // .. +CLAP_TIMERS: timers that CLAP plugins asked for
 #define CLAP_TIMERS    24
 #define WM_VST_WAKE    (WM_APP + 60)           // a plugin asked for the window's thread
@@ -16308,16 +16309,19 @@ static void EdFollow() { if (gEdWnd) EdRender(); }   // the window moved / chang
 
 // ---- installing a voice (Windows' "Text-to-speech" feature for a language), then refreshing the list ----
 struct VoiceInstall { HANDLE proc; int accent; };
-static void VoiceProgressTick()                 // (every second while installing) progress bar + button text
+static void VoiceProgressTick()                 // (every 100 ms while installing, TIMER_VOICEPROG) progress bar + button text
 {
     if (!gVoiceInstalling) return;
-    HANDLE f = CreateFileW(gVoiceLog, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    static DWORD lastRead = 0;                  // (the log: once a second)
+    HANDLE f = GetTickCount() - lastRead >= 1000 ? CreateFileW(gVoiceLog, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr) : INVALID_HANDLE_VALUE;
     if (f != INVALID_HANDLE_VALUE) {
+        lastRead = GetTickCount();
         static char buf[65536];
         DWORD size = GetFileSize(f, nullptr), got = 0;
         if (size != INVALID_FILE_SIZE) {
             if (size > sizeof(buf) - 1) SetFilePointer(f, -(LONG)(sizeof(buf) - 1), nullptr, FILE_END);
             ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+            { DWORD o = 0; for (DWORD i = 0; i < got; i++) if (buf[i]) buf[o++] = buf[i]; got = o; }   // (2.2.1: a UTF-16 log reads the same)
             buf[got] = 0;
             for (int i = (int)got - 1; i > 0; i--)       // the last "NN.N%" DISM wrote
                 if (buf[i] == '%' && isdigit((unsigned char)buf[i - 1])) {
@@ -16331,7 +16335,10 @@ static void VoiceProgressTick()                 // (every second while installin
     wchar_t t[32];
     if (gVoicePct >= 0) wsprintfW(t, L"Installing %d%%", gVoicePct);
     else { DWORD sec = (GetTickCount() - gVoiceStart) / 1000; wsprintfW(t, L"Installing %u:%02u", sec / 60, sec % 60); }
-    if (!gTtsBusy) { SetDlgItemTextW(gWnd, IDC_TTSSPEAK, t); FitOne(GetDlgItem(gWnd, IDC_TTSSPEAK)); }
+    if (!gTtsBusy) {                            // (only when it changes: this runs 10 times a second now)
+        wchar_t cur[32]; GetDlgItemTextW(gWnd, IDC_TTSSPEAK, cur, 32);
+        if (lstrcmpW(cur, t)) { SetDlgItemTextW(gWnd, IDC_TTSSPEAK, t); FitOne(GetDlgItem(gWnd, IDC_TTSSPEAK)); }
+    }
     InvalidateRect(GetDlgItem(gWnd, IDC_VOICEPROG), nullptr, FALSE);
 }
 static void DrawVoiceProgress(DRAWITEMSTRUCT* d)   // thin bar: track + accent fill (sliding while the % isn't known yet)
@@ -16342,7 +16349,12 @@ static void DrawVoiceProgress(DRAWITEMSTRUCT* d)   // thin bar: track + accent f
     HBRUSH tb = CreateSolidBrush(gDark ? DK_TRACK : LT_TRACK); FillRect(dc, &tr, tb); DeleteObject(tb);
     RECT fr = tr; const int W = tr.right - tr.left;
     if (gVoicePct >= 0) fr.right = tr.left + W * gVoicePct / 100;
-    else { int seg = W / 5, pos = (int)((GetTickCount() - gVoiceStart) / 1000 % 5); fr.left = tr.left + pos * seg; fr.right = fr.left + seg; }
+    else {                                      // (2.2.1) a piece sliding across smoothly, every 2 s, while there's no % yet
+        const int seg = W / 5, ph = (int)((GetTickCount() - gVoiceStart) % 2000);
+        fr.left = tr.left - seg + (W + seg) * ph / 2000; fr.right = fr.left + seg;
+        if (fr.left < tr.left) fr.left = tr.left;
+        if (fr.right > tr.right) fr.right = tr.right;
+    }
     HBRUSH ab = CreateSolidBrush(ACCENT); FillRect(dc, &fr, ab); DeleteObject(ab);
 }
 static DWORD WINAPI VoiceInstallWait(LPVOID arg)
@@ -16376,6 +16388,7 @@ static void TtsInstallVoice(int accent)
     if (!t) { CloseHandle(se.hProcess); HeapFree(GetProcessHeap(), 0, vi); return; }
     CloseHandle(t);
     gVoiceInstalling = true; gVoicePct = -1; gVoiceStart = GetTickCount();
+    SetTimer(gWnd, TIMER_VOICEPROG, 100, nullptr);   // (2.2.1)
     VoiceProgressTick();
     ShowWindow(GetDlgItem(gWnd, IDC_VOICEPROG), (gLayoutNew ? CtlShowing(IDC_VOICEPROG) : gPage == PAGE_SOUND) ? SW_SHOWNA : SW_HIDE);
 }
@@ -16412,6 +16425,7 @@ static void DlNotify(const wchar_t* title, const wchar_t* text);   // (2.2.0, be
 static void OnVoiceInstalled(DWORD code, int accent)
 {
     gVoiceInstalling = false;
+    KillTimer(gWnd, TIMER_VOICEPROG);           // (2.2.1)
     ShowWindow(GetDlgItem(gWnd, IDC_VOICEPROG), SW_HIDE);
     DeleteFileW(gVoiceLog);
     if (code == 3010) code = 0;                 // DISM: installed, Windows restart "suggested"
@@ -33425,8 +33439,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         else if (w == TIMER_KEY) PollKeyCapture();
         else if (w == TIMER_DLNOTE) DlNoteIconGone();
+        else if (w == TIMER_VOICEPROG) VoiceProgressTick();   // (2.2.1)
         else if (w == TIMER_SCROLLFIT) { KillTimer(h, TIMER_SCROLLFIT); if (!gMoving) Layout(); else SetTimer(h, TIMER_SCROLLFIT, 200, nullptr); }
-        else if (w == TIMER_CLEANUP) { if (!gMoving) { CleanupOldExe(); VoiceProgressTick(); } }
+        else if (w == TIMER_CLEANUP) { if (!gMoving) CleanupOldExe(); }
         else if (w == TIMER_FXKEYS) PollFxKeys();
         else if (w == TIMER_OSD) OsdTick();
         else if (w == TIMER_PICANIM) { if (!gMoving) PicAnimTick(); }   // (a GIF background pauses while you drag)
