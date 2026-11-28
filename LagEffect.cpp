@@ -24,7 +24,7 @@
 // Releasing an update: bump APP_VERSION below, build, then create a GitHub release whose tag
 // is the version (e.g. v1.4.0) and attach LagEffect.exe. The app's "Check now" button finds it.
 
-#define APP_VERSION L"2.2.0"
+#define APP_VERSION L"2.2.1"
 #define DEFAULT_UPDATE_REPO L"slavward/LagEffect"
 
 #define UNICODE
@@ -8216,6 +8216,7 @@ static void StkRefresh(const RECT* also)        // pictures on top changed: re-c
 #define TIMER_VST      44                      // plugins: only runs while Plugins is on in Settings > Features
 #define TIMER_SCROLLFIT 45                     // (1.90.0, New) the window was resized: which boxes fit, again
 #define TIMER_DLNOTE   46                      // (2.2.0) take away the notification's own tray icon after a while
+#define TIMER_VOICEPROG 47                     // (2.2.1) a voice installing: its bar and time (it rode on TIMER_CLEANUP, which stops itself)
 #define TIMER_CLAP0    200                     // .. +CLAP_TIMERS: timers that CLAP plugins asked for
 #define CLAP_TIMERS    24
 #define WM_VST_WAKE    (WM_APP + 60)           // a plugin asked for the window's thread
@@ -15125,9 +15126,20 @@ static void TtsEnsureListed() { if (!gTtsListed) { TtsListVoices(); TtsFillVoice
 struct TtsJob { wchar_t text[600]; wchar_t xml[3000]; wchar_t voice[512]; int rate, pitch, room, srcRate; bool natural, split, vary; short* data; unsigned len; bool ok;
                 // (1.70.2) the accent's other voices to try if its first one won't speak, before Windows' default; what happened
                 wchar_t name[128], alt[TTS_ALTS][512], altName[TTS_ALTS][128], used[128], failed[300]; int nAlt;
-                unsigned msVoice, msSpeak, msAfter; DWORD t0; bool warm; };   // (2.2.0) how long: getting the voice, speaking, after; warm = only load the voice
+                unsigned msVoice, msSpeak, msAfter; DWORD t0; bool warm;
+                wchar_t refused[TTS_ALTS + 1][512]; int nRefused; unsigned msRefused; int acc; };   // (2.2.1) voices that wouldn't speak this line, the time they took, its accent   // (2.2.0) how long: getting the voice, speaking, after; warm = only load the voice
 static wchar_t gTtsLastUsed[128], gTtsLastFailed[300];   // (bug info) the last line: which voice spoke it, which wouldn't
-static unsigned gTtsLastMs[4];                  // (2.2.0, bug info) the last line: voice ready, spoken, after (resample...), and in all
+static unsigned gTtsLastMs[5];                  // (2.2.0, bug info) the last line: voice ready, spoken, after (resample...), in all, (2.2.1) on voices that wouldn't speak
+// (2.2.1) Voices that wouldn't speak this run (an online one with no service, one Windows won't hand over): each try cost ~3 s
+// every line. Remembered (window thread) and skipped from then on.
+static wchar_t gTtsRefused[16][512]; static int gTtsRefusedN = 0;
+static bool TtsIsRefused(const wchar_t* id) { for (int i = 0; i < gTtsRefusedN; i++) if (!lstrcmpiW(gTtsRefused[i], id)) return true; return false; }
+static void TtsRefusedAdd(const wchar_t* id)
+{
+    if (!id[0] || TtsIsRefused(id)) return;
+    if (gTtsRefusedN == 16) { for (int i = 1; i < 16; i++) lstrcpynW(gTtsRefused[i - 1], gTtsRefused[i], 512); gTtsRefusedN--; }
+    lstrcpynW(gTtsRefused[gTtsRefusedN++], id, 512);
+}
 
 // Accents: your words read by a real Windows voice for that language / region (a Spanish (Mexico) voice reading
 // English sounds Mexican, and so on), at that accent's own pace (a little different every line), with some of
@@ -15618,26 +15630,36 @@ static void TtsRunJob(TtsJob* j)                // (the TTS thread) one line
         ISpVoice* v = TtsVoiceGet(j->voice);
         IStream* mem = nullptr; ISpStream* ss = nullptr;
         WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 24000, 48000, 2, 16, 0 };
+        bool spoke = false;
         if (v && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem)) && SUCCEEDED(CoCreateInstance(kCLSID_SpStream, nullptr, CLSCTX_ALL, kIID_ISpStream, (void**)&ss))
             && SUCCEEDED(ss->SetBaseStream(mem, kSPDFID_WaveFormatEx, &wf)) && SUCCEEDED(v->SetOutput(ss, TRUE)))
-            v->Speak(L"ok", SPF_DEFAULT | SPF_IS_NOT_XML, nullptr);
+            spoke = SUCCEEDED(v->Speak(L"ok", SPF_DEFAULT | SPF_IS_NOT_XML, nullptr));
         if (ss) { ss->Close(); ss->Release(); }
         if (mem) mem->Release();
+        if (!spoke && j->voice[0]) {            // (2.2.1) it won't speak: the window remembers, so lines skip it
+            TtsVoiceDrop(j->voice);
+            wchar_t* id = (wchar_t*)malloc(512 * sizeof(wchar_t));
+            if (id) { lstrcpynW(id, j->voice, 512); if (!PostMessageW(gWnd, WM_APP + 27, 0, (LPARAM)id)) free(id); }
+        }
         HeapFree(GetProcessHeap(), 0, j);
         return;
     }
     // Newer voices can refuse (an online one with no connection, one Windows won't hand to older apps): then the
     // accent's other voices, then Windows' default. j->used / j->failed say what happened.
+    const DWORD tr0 = GetTickCount(); DWORD tLast = tr0;
+    auto refused = [&](const wchar_t* id) { if (j->nRefused <= TTS_ALTS) lstrcpynW(j->refused[j->nRefused++], id, 512); };   // (2.2.1)
     j->ok = TtsRender(j, true);
     if (j->ok) lstrcpynW(j->used, j->voice[0] ? j->name : L"Windows' default voice", 128);
     else if (j->voice[0]) {
-        lstrcpynW(j->failed, j->name, 300);
+        lstrcpynW(j->failed, j->name, 300); refused(j->voice);
         for (int k = 0; k < j->nAlt && !j->ok; k++) {
             lstrcpynW(j->voice, j->alt[k], 512);
+            tLast = GetTickCount();
             if (TtsRender(j, true)) { j->ok = true; lstrcpynW(j->used, j->altName[k], 128); }
-            else { const int n = lstrlenW(j->failed); if (n < 250) { wsprintfW(j->failed + n, L", "); lstrcpynW(j->failed + n + 2, j->altName[k], 300 - n - 2); } }
+            else { refused(j->alt[k]); const int n = lstrlenW(j->failed); if (n < 250) { wsprintfW(j->failed + n, L", "); lstrcpynW(j->failed + n + 2, j->altName[k], 300 - n - 2); } }
         }
-        if (!j->ok && TtsRender(j, false)) { j->ok = true; lstrcpynW(j->used, L"Windows' default voice", 128); }
+        if (!j->ok) { tLast = GetTickCount(); if (TtsRender(j, false)) { j->ok = true; lstrcpynW(j->used, L"Windows' default voice", 128); } }
+        j->msRefused = tLast - tr0;             // (2.2.1: the time spent on voices that wouldn't speak)
     }
     const DWORD ta = GetTickCount();
     if (j->ok) TtsResample(j->data, j->len, j->srcRate);
@@ -15803,11 +15825,19 @@ static void TtsSpeakNow(const wchar_t* given)
         int v = TtsVoiceFor(acc);
         if (v >= 0) lstrcpynW(j->voice, gTtsIds[v], 512);
         j->rate = acc == gTtsSpeakAs ? TTS_ACCENTS[acc].rate : TtsPhrase(j->text, 600, acc);   // (in its own language: no word swaps)
+        j->acc = acc;                           // (2.2.1)
         int all[TTS_ALTS + 1]; const int n = TtsVoicesFor(acc, all, TTS_ALTS + 1);   // (its others, if that one won't speak)
         for (int k = 0; k < n && j->nAlt < TTS_ALTS; k++) if (all[k] != v) {
             lstrcpynW(j->alt[j->nAlt], gTtsIds[all[k]], 512); lstrcpynW(j->altName[j->nAlt], gTtsNames[all[k]], 128); j->nAlt++;
         }
     }
+    if (j->voice[0] && TtsIsRefused(j->voice)) {   // (2.2.1) it wouldn't speak earlier this run: its next working one, else the default
+        j->voice[0] = 0;
+        for (int k = 0; k < j->nAlt && !j->voice[0]; k++) if (!TtsIsRefused(j->alt[k])) lstrcpynW(j->voice, j->alt[k], 512);
+    }
+    { int o = 0; for (int k = 0; k < j->nAlt; k++) if (!TtsIsRefused(j->alt[k]) && lstrcmpiW(j->alt[k], j->voice)) {   // (and no refused ones to fall back on)
+          if (o != k) { lstrcpynW(j->alt[o], j->alt[k], 512); lstrcpynW(j->altName[o], j->altName[k], 128); } o++; }
+      j->nAlt = o; }
     for (int i = 0; i < gTtsCount; i++) if (!lstrcmpiW(gTtsIds[i], j->voice)) lstrcpynW(j->name, gTtsNames[i], 128);
     j->rate += gTtsRate; j->pitch = gTtsPitch; j->room = gTtsRoom; j->natural = gTtsNatural;
     // The realistic ("Natural") voices already sound human: they only get the pauses, not the per-sentence
@@ -15841,9 +15871,14 @@ static void TtsWarm(int as)                     // (2.2.0) load the voice the ne
     const int sel = (int)SendDlgItemMessageW(gWnd, IDC_TTSVOICE, CB_GETCURSEL, 0, 0);
     if (sel > 0 && sel - 1 < gTtsCount) lstrcpynW(j->voice, gTtsIds[sel - 1], 512);
     const int acc = as > 0 && as < TTS_ACCENT_N ? as : gTtsAccent;
-    if (acc > 0 && acc < TTS_ACCENT_N) { const int v = TtsVoiceFor(acc); if (v >= 0) lstrcpynW(j->voice, gTtsIds[v], 512); }
+    if (acc > 0 && acc < TTS_ACCENT_N) {        // (2.2.1: its first voice that hasn't refused)
+        int all[TTS_ALTS + 1]; const int n = TtsVoicesFor(acc, all, TTS_ALTS + 1);
+        for (int k = 0; k < n; k++) if (!TtsIsRefused(gTtsIds[all[k]])) { lstrcpynW(j->voice, gTtsIds[all[k]], 512); break; }
+    }
+    if (j->voice[0] && TtsIsRefused(j->voice)) j->voice[0] = 0;
     if (!TtsPost(j)) HeapFree(GetProcessHeap(), 0, j);
 }
+static void TtsInstallVoice(int accent);   // (2.2.1, below)
 static void OnTtsDone(TtsJob* j)
 {
     lstrcpynW(gTtsLastUsed, j->ok ? j->used : L"nothing", 128); lstrcpynW(gTtsLastFailed, j->failed, 300);
@@ -15862,6 +15897,25 @@ static void OnTtsDone(TtsJob* j)
         }
     }
     gTtsLastMs[0] = j->msVoice; gTtsLastMs[1] = j->msSpeak; gTtsLastMs[2] = j->msAfter; gTtsLastMs[3] = GetTickCount() - j->t0;   // (2.2.0)
+    gTtsLastMs[4] = j->msRefused;
+    for (int i = 0; i < j->nRefused; i++) TtsRefusedAdd(j->refused[i]);   // (2.2.1: not tried again this run)
+    bool accDead = false;                       // (2.2.1) every voice the accent has refused?
+    if (j->nRefused && j->acc > 0 && j->acc < TTS_ACCENT_N) {
+        int all[TTS_ALTS + 1]; const int n = TtsVoicesFor(j->acc, all, TTS_ALTS + 1);
+        accDead = true; for (int k = 0; k < n; k++) if (!TtsIsRefused(gTtsIds[all[k]])) accDead = false;
+    }
+    if (accDead && !gVoiceInstalling) {         // (2.2.1) none of its voices works:
+        static unsigned asked = 0;              // offer Windows' own voice for it, on this PC (once per accent per run)
+        if (!(asked & (1u << (j->acc & 31)))) {
+            asked |= 1u << (j->acc & 31);
+            const TtsAccent& a = TTS_ACCENTS[j->acc];
+            wchar_t m[700];
+            swprintf(m, 700, L"The %ls voices Windows lists here are online ones, and they wouldn't speak (each try took a few seconds), so Windows' "
+                             L"default voice read it, without the accent.\n\nInstall Windows' own %ls voice on this PC? It works offline and starts at once. "
+                             L"Windows will ask for permission, then it downloads in the background (usually a minute or two).", a.name, a.voiceName);
+            if (MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) == IDYES) TtsInstallVoice(j->acc);
+        }
+    }
     if (j->ok && gTtsQuiet && (gPads[TTS_SLOT].playing || gPads[TTS_SLOT].trigger || gTtsReadyN)) {   // (2.2.0) the TTS voice's lines:
         if (gTtsReadyN < 3) { gTtsReady[gTtsReadyN] = j->data; gTtsReadyLen[gTtsReadyN++] = j->len; j->data = nullptr; }   // the last one's still playing: this
         else HeapFree(GetProcessHeap(), 0, j->data);                                                                     // one waits its turn (TtsReadyTick), not cut it off
@@ -16255,16 +16309,19 @@ static void EdFollow() { if (gEdWnd) EdRender(); }   // the window moved / chang
 
 // ---- installing a voice (Windows' "Text-to-speech" feature for a language), then refreshing the list ----
 struct VoiceInstall { HANDLE proc; int accent; };
-static void VoiceProgressTick()                 // (every second while installing) progress bar + button text
+static void VoiceProgressTick()                 // (every 100 ms while installing, TIMER_VOICEPROG) progress bar + button text
 {
     if (!gVoiceInstalling) return;
-    HANDLE f = CreateFileW(gVoiceLog, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    static DWORD lastRead = 0;                  // (the log: once a second)
+    HANDLE f = GetTickCount() - lastRead >= 1000 ? CreateFileW(gVoiceLog, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr) : INVALID_HANDLE_VALUE;
     if (f != INVALID_HANDLE_VALUE) {
+        lastRead = GetTickCount();
         static char buf[65536];
         DWORD size = GetFileSize(f, nullptr), got = 0;
         if (size != INVALID_FILE_SIZE) {
             if (size > sizeof(buf) - 1) SetFilePointer(f, -(LONG)(sizeof(buf) - 1), nullptr, FILE_END);
             ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+            { DWORD o = 0; for (DWORD i = 0; i < got; i++) if (buf[i]) buf[o++] = buf[i]; got = o; }   // (2.2.1: a UTF-16 log reads the same)
             buf[got] = 0;
             for (int i = (int)got - 1; i > 0; i--)       // the last "NN.N%" DISM wrote
                 if (buf[i] == '%' && isdigit((unsigned char)buf[i - 1])) {
@@ -16278,7 +16335,10 @@ static void VoiceProgressTick()                 // (every second while installin
     wchar_t t[32];
     if (gVoicePct >= 0) wsprintfW(t, L"Installing %d%%", gVoicePct);
     else { DWORD sec = (GetTickCount() - gVoiceStart) / 1000; wsprintfW(t, L"Installing %u:%02u", sec / 60, sec % 60); }
-    if (!gTtsBusy) { SetDlgItemTextW(gWnd, IDC_TTSSPEAK, t); FitOne(GetDlgItem(gWnd, IDC_TTSSPEAK)); }
+    if (!gTtsBusy) {                            // (only when it changes: this runs 10 times a second now)
+        wchar_t cur[32]; GetDlgItemTextW(gWnd, IDC_TTSSPEAK, cur, 32);
+        if (lstrcmpW(cur, t)) { SetDlgItemTextW(gWnd, IDC_TTSSPEAK, t); FitOne(GetDlgItem(gWnd, IDC_TTSSPEAK)); }
+    }
     InvalidateRect(GetDlgItem(gWnd, IDC_VOICEPROG), nullptr, FALSE);
 }
 static void DrawVoiceProgress(DRAWITEMSTRUCT* d)   // thin bar: track + accent fill (sliding while the % isn't known yet)
@@ -16289,7 +16349,12 @@ static void DrawVoiceProgress(DRAWITEMSTRUCT* d)   // thin bar: track + accent f
     HBRUSH tb = CreateSolidBrush(gDark ? DK_TRACK : LT_TRACK); FillRect(dc, &tr, tb); DeleteObject(tb);
     RECT fr = tr; const int W = tr.right - tr.left;
     if (gVoicePct >= 0) fr.right = tr.left + W * gVoicePct / 100;
-    else { int seg = W / 5, pos = (int)((GetTickCount() - gVoiceStart) / 1000 % 5); fr.left = tr.left + pos * seg; fr.right = fr.left + seg; }
+    else {                                      // (2.2.1) a piece sliding across smoothly, every 2 s, while there's no % yet
+        const int seg = W / 5, ph = (int)((GetTickCount() - gVoiceStart) % 2000);
+        fr.left = tr.left - seg + (W + seg) * ph / 2000; fr.right = fr.left + seg;
+        if (fr.left < tr.left) fr.left = tr.left;
+        if (fr.right > tr.right) fr.right = tr.right;
+    }
     HBRUSH ab = CreateSolidBrush(ACCENT); FillRect(dc, &fr, ab); DeleteObject(ab);
 }
 static DWORD WINAPI VoiceInstallWait(LPVOID arg)
@@ -16323,6 +16388,7 @@ static void TtsInstallVoice(int accent)
     if (!t) { CloseHandle(se.hProcess); HeapFree(GetProcessHeap(), 0, vi); return; }
     CloseHandle(t);
     gVoiceInstalling = true; gVoicePct = -1; gVoiceStart = GetTickCount();
+    SetTimer(gWnd, TIMER_VOICEPROG, 100, nullptr);   // (2.2.1)
     VoiceProgressTick();
     ShowWindow(GetDlgItem(gWnd, IDC_VOICEPROG), (gLayoutNew ? CtlShowing(IDC_VOICEPROG) : gPage == PAGE_SOUND) ? SW_SHOWNA : SW_HIDE);
 }
@@ -16359,6 +16425,7 @@ static void DlNotify(const wchar_t* title, const wchar_t* text);   // (2.2.0, be
 static void OnVoiceInstalled(DWORD code, int accent)
 {
     gVoiceInstalling = false;
+    KillTimer(gWnd, TIMER_VOICEPROG);           // (2.2.1)
     ShowWindow(GetDlgItem(gWnd, IDC_VOICEPROG), SW_HIDE);
     DeleteFileW(gVoiceLog);
     if (code == 3010) code = 0;                 // DISM: installed, Windows restart "suggested"
@@ -28395,8 +28462,8 @@ static void SpeechBugInfo(wchar_t* o, int cap)
            WsModelHave(gWsModel) ? L"downloaded" : L"not downloaded", WsCpuOk() ? L"ok" : L"no AVX2", gWs.state.load(), gWs.passes.load(), gWs.lastMs.load(), gWs.threads);
     if (gSpTr) BugAdd(o, cap, L"Translating for the TTS voice: from %ls, %ls model (%ls)%ls", SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name,
                       WS_MODELS[3 + gWsTrModel].name, WsModelHave(3 + gWsTrModel) ? L"downloaded" : L"not downloaded", SpTrNow() ? L", on now" : L"");   // (2.1.0)
-    BugAdd(o, cap, L"TTS, the last line: voice ready %u ms, spoken %u ms, after %u ms, %u ms in all (from Speak / the sentence's end to its sound)",
-           gTtsLastMs[0], gTtsLastMs[1], gTtsLastMs[2], gTtsLastMs[3]);   // (2.2.0)
+    BugAdd(o, cap, L"TTS, the last line: voice ready %u ms, spoken %u ms, after %u ms, %u ms in all (from Speak / the sentence's end to its sound), %u ms of that on voices that wouldn't speak; %d skipped this run",
+           gTtsLastMs[0], gTtsLastMs[1], gTtsLastMs[2], gTtsLastMs[3], gTtsLastMs[4], gTtsRefusedN);   // (2.2.0, 2.2.1)
     if (gSpToDa) BugAdd(o, cap, L"Speak it in Danish: model %ls, %ls, last %u ms%ls%ls", LtHave() ? L"downloaded" : L"not downloaded",
                         gLtLoaded.load() ? L"loaded" : L"not loaded", gLtLastMs.load(), SpToDaNow() ? L", on now" : L"", gLtErr[0] ? gLtErr : L"");   // (2.2.0)
     BugAdd(o, cap, L"Morse voice: %ls, %ls, %d wpm, %d Hz, %d%%, your voice %ls, fastest %d%% (0 = no limit), %ls, playing at %d%%, %.1f s behind", gMoOn.load() ? L"on" : L"off",
@@ -33372,8 +33439,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         else if (w == TIMER_KEY) PollKeyCapture();
         else if (w == TIMER_DLNOTE) DlNoteIconGone();
+        else if (w == TIMER_VOICEPROG) VoiceProgressTick();   // (2.2.1)
         else if (w == TIMER_SCROLLFIT) { KillTimer(h, TIMER_SCROLLFIT); if (!gMoving) Layout(); else SetTimer(h, TIMER_SCROLLFIT, 200, nullptr); }
-        else if (w == TIMER_CLEANUP) { if (!gMoving) { CleanupOldExe(); VoiceProgressTick(); } }
+        else if (w == TIMER_CLEANUP) { if (!gMoving) CleanupOldExe(); }
         else if (w == TIMER_FXKEYS) PollFxKeys();
         else if (w == TIMER_OSD) OsdTick();
         else if (w == TIMER_PICANIM) { if (!gMoving) PicAnimTick(); }   // (a GIF background pauses while you drag)
@@ -33552,6 +33620,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
         SpeechStatus();
         return 0;
     }
+    case WM_APP + 27:                           // (2.2.1) a voice wouldn't speak while being loaded ahead: skipped from now on (lParam, to free)
+        if (l) { TtsRefusedAdd((const wchar_t*)l); free((void*)l); }
+        return 0;
     case WM_APP + 24:                           // (2.2.0) Speak it in Danish: wParam 1 the Danish (lParam, to free), 2 it couldn't load (why)
         if (l) {
             if (w == 1 && gSpTts && SpToDaNow()) { lstrcpynW(gSpHeard, (const wchar_t*)l, 400); TtsSay((const wchar_t*)l, TtsAccentByName(L"Danish")); SpeechStatus(); }
