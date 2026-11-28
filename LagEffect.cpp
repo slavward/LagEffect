@@ -6402,6 +6402,7 @@ static int gWsModel = 1;                        // 0 Fast (tiny.en), 1 Good (bas
 static bool gSpTr = false;                      // (2.1.0, New) the TTS voice says what you say translated into English
 static int  gSpTrLang = 0;                      // (2.1.0) which language you speak: SP_LANGS
 static int  gWsTrModel = 2;                     // (2.1.0) the translating model: 0 Fast, 1 Good, 2 Best (WS_MODELS[3 + this])
+static bool gSpToDa = false;                    // (2.2.0, New) you speak English: the TTS voice says it in Danish (translate.cpp)
 struct SpLang { const char* code; const wchar_t* name; };
 static const SpLang SP_LANGS[] = {              // (2.1.0) Whisper's codes; Danish first (asked for), then by name
     { "da", L"Danish" }, { "ar", L"Arabic" }, { "zh", L"Chinese" }, { "cs", L"Czech" }, { "nl", L"Dutch" }, { "fi", L"Finnish" },
@@ -6414,7 +6415,8 @@ static const SpLang SP_LANGS[] = {              // (2.1.0) Whisper's codes; Dani
 static bool SpeechRunning();
 static wchar_t gSpEngine[128] = L"", gSpErr[300] = L"", gSpHeard[400] = L"";
 static DWORD gSpRetryAt = 0; static bool gSpErrShown = false;
-static wchar_t gTtsQ[4][600]; static int gTtsQN = 0;
+static wchar_t gTtsQ[4][600]; static int gTtsQN = 0; static int gTtsQAs[4];   // (2.2.0: as = already in that accent's language)
+static int gTtsSpeakAs = 0;                     // (2.2.0) the line being started is in this accent's language: its voice, none of its word swaps
 
 
 static void DrawLoopView(DRAWITEMSTRUCT* d); static void DrawBbView(DRAWITEMSTRUCT* d);
@@ -8754,6 +8756,7 @@ enum { PAGE_MAIN = 0, PAGE_MIC = 1, PAGE_FX = 2, PAGE_SOUND = 3, PAGE_CLIPS = 4,
 #define IDC_NCWHEEL   4896                      // (1.90.2, New) Settings > Controls: the mouse wheel changes settings
 #define IDC_SPTR      4986                      // (2.1.0, New) Speech > TTS & Morse > Talk for me: translate for the TTS voice
 #define IDC_SPTRLANG  4987
+#define IDC_SPTODA    4988                      // (2.2.0, New) ... Talk for me: English into Danish for the TTS voice
 #define IDC_TWOCOL    4985                      // (2.0.0, New) Settings > General > Window: two columns when wide
 #define IDC_HSTARHINT 4980                      // (1.92.2) Home > Starred: "nothing starred yet"
 #define IDC_HMETER    4990                      // (1.91.0, New) Home: your mic's level
@@ -15214,6 +15217,7 @@ static const TtsAccent TTS_ACCENTS[] = {
 };
 #undef SWN
 #define TTS_ACCENT_N ((int)(sizeof(TTS_ACCENTS) / sizeof(TTS_ACCENTS[0])))
+static int TtsAccentByName(const wchar_t* n) { for (int i = 1; i < TTS_ACCENT_N; i++) if (!lstrcmpiW(TTS_ACCENTS[i].name, n)) return i; return 0; }   // (2.2.0)
 static unsigned TtsRand(unsigned n)             // a different pick every line
 {
     static unsigned s = GetTickCount() | 1;
@@ -15649,11 +15653,12 @@ static void TtsSpeakNow(const wchar_t* given)
     lstrcpynW(j->text, text, 600);
     int sel = (int)SendDlgItemMessageW(gWnd, IDC_TTSVOICE, CB_GETCURSEL, 0, 0);
     if (sel > 0 && sel - 1 < gTtsCount) lstrcpynW(j->voice, gTtsIds[sel - 1], 512);
-    if (gTtsAccent > 0 && gTtsAccent < TTS_ACCENT_N) {   // the accent's voice wins (if it's installed)
-        int v = TtsVoiceFor(gTtsAccent);
+    const int acc = gTtsSpeakAs > 0 && gTtsSpeakAs < TTS_ACCENT_N ? gTtsSpeakAs : gTtsAccent;   // (2.2.0: a line already in Danish: the Danish voice)
+    if (acc > 0 && acc < TTS_ACCENT_N) {        // the accent's voice wins (if it's installed)
+        int v = TtsVoiceFor(acc);
         if (v >= 0) lstrcpynW(j->voice, gTtsIds[v], 512);
-        j->rate = TtsPhrase(j->text, 600, gTtsAccent);
-        int all[TTS_ALTS + 1]; const int n = TtsVoicesFor(gTtsAccent, all, TTS_ALTS + 1);   // (its others, if that one won't speak)
+        j->rate = acc == gTtsSpeakAs ? TTS_ACCENTS[acc].rate : TtsPhrase(j->text, 600, acc);   // (in its own language: no word swaps)
+        int all[TTS_ALTS + 1]; const int n = TtsVoicesFor(acc, all, TTS_ALTS + 1);   // (its others, if that one won't speak)
         for (int k = 0; k < n && j->nAlt < TTS_ALTS; k++) if (all[k] != v) {
             lstrcpynW(j->alt[j->nAlt], gTtsIds[all[k]], 512); lstrcpynW(j->altName[j->nAlt], gTtsNames[all[k]], 128); j->nAlt++;
         }
@@ -16504,6 +16509,8 @@ static void AddTips()
                     L"downloaded once: Best is the one to use). It speaks when you finish a sentence, a second or so later. "
                     L"Bleep, captions, Morse and voice commands still listen in English.");
     TipId(IDC_SPTRLANG, L"The language you speak.");
+    TipId(IDC_SPTODA, L"You speak English; the TTS voice says it in Danish, with a Danish voice. The translating runs on this PC "
+                      L"(its own model, 413 MB, downloaded once). It speaks when you finish a sentence. One or the other with Translate from.");
     TipId(IDC_MORSEON, L"What you say is typed out by Whisper and played as Morse code where your voice plays. It speeds up to keep up with you, "
                        L"up to 2x your speed (change that in its settings: faster keeps up better but sounds like clicks), and skips to your "
                        L"newest sentence when it's still behind (or plays every word, if you pick that). Live captions show "
@@ -25392,6 +25399,163 @@ static void WsDownload(int m)
     if (t) CloseHandle(t); else gWsDl = -1;
 }
 
+// ======================= 2.2.0: Speak it in Danish (English -> Danish for the TTS voice) =======================
+// What Whisper hears you say (English) goes through a translation model on this PC (translate.cpp: CTranslate2 +
+// SentencePiece) and the TTS voice says the Danish with a Danish voice. The model (quickmt-en-da, CC BY 4.0, from
+// huggingface.co/quickmt, pinned to one commit) is six files in Models\quickmt-en-da, downloaded once and checked.
+// It's loaded (8-bit) on its own thread while it's wanted, and let go when it isn't (it's ~100 MB in memory).
+extern "C" { void* lt_open(const wchar_t* dir, int threads, char* err, int errcap); int lt_translate(void* h, const char* in, char* out, int cap); void lt_close(void* h); }
+struct LtFile { const wchar_t* name; const char* sha256; int mb; };   // sha256 nullptr: a small file (the pinned commit is what's checked)
+static const LtFile LT_FILES[6] = {
+    { L"model.bin",              "dfdd52ec90e4661131251f5a8a15882c2774df6a7a9970c3298b1c938f5b9681", 410 },
+    { L"src.spm.model",          "8eda8069d07624408f632a155bbfb6db9794b8bb7bdbc9040c8ec16d499b6ef2", 1 },
+    { L"tgt.spm.model",          "688ecf3cf51d2cf7497720ba36e5f3c6bdfea75630c2c2c8afcf8a0de3580d06", 1 },
+    { L"config.json", nullptr, 0 }, { L"source_vocabulary.json", nullptr, 1 }, { L"target_vocabulary.json", nullptr, 1 },
+};
+#define LT_REPO   L"/quickmt/quickmt-en-da/resolve/b1a33496e6b053217f8eed476f9e43a6cfe92fb7/"
+#define LT_MB     413
+static std::atomic<int> gLtDl{ 0 }, gLtDlPct{ 0 };   // downloading (1), how far
+static bool gLtAsked = false, gLtBroken = false;
+static wchar_t gLtErr[300] = L"";
+static void LtDir(wchar_t* out, int cap, const wchar_t* file)   // %APPDATA%\LagEffect\Models\quickmt-en-da[\file]
+{
+    WsModelPath(-1, out, cap);
+    if (lstrlenW(out) + 16 < cap) lstrcatW(out, L"\\quickmt-en-da");
+    if (file && lstrlenW(out) + lstrlenW(file) + 2 < cap) { lstrcatW(out, L"\\"); lstrcatW(out, file); }
+}
+static bool LtHave() { for (const LtFile& f : LT_FILES) { wchar_t p[MAX_PATH]; LtDir(p, MAX_PATH, f.name); if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) return false; } return true; }
+static DWORD WINAPI LtDownloadThread(LPVOID)     // the six files, each to .part, SHA-256 checked where known, then renamed
+{
+    wchar_t dir[MAX_PATH]; WsModelPath(-1, dir, MAX_PATH); CreateDirectoryW(dir, nullptr);
+    LtDir(dir, MAX_PATH, nullptr); CreateDirectoryW(dir, nullptr);
+    bool ok = true; unsigned long long done = 0;
+    HINTERNET s = WinHttpOpen(L"LagEffect/" APP_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET c = s ? WinHttpConnect(s, L"huggingface.co", INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+    if (!c) ok = false;
+    for (int i = 0; i < 6 && ok; i++) {
+        const LtFile& lf = LT_FILES[i];
+        wchar_t path[MAX_PATH], part[MAX_PATH + 8], url[300];
+        LtDir(path, MAX_PATH, lf.name);
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) { done += (unsigned long long)lf.mb << 20; continue; }
+        lstrcpyW(part, path); lstrcatW(part, L".part");
+        swprintf(url, 300, L"%ls%ls", LT_REPO, lf.name);
+        ok = false;
+        HINTERNET r = WinHttpOpenRequest(c, L"GET", url, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr)) {
+            DWORD status = 0, sz = sizeof(status);
+            WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+            HANDLE f = status == 200 ? CreateFileW(part, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE;
+            HCRYPTPROV prov = 0; HCRYPTHASH h = 0;
+            if (f != INVALID_HANDLE_VALUE && CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h)) {
+                static char buf[1 << 16]; DWORD got = 0; unsigned long long have = 0; ok = true;
+                while (ok) {
+                    if (!WinHttpReadData(r, buf, sizeof(buf), &got)) { ok = false; break; }
+                    if (!got) break;
+                    DWORD wr = 0;
+                    if (!WriteFile(f, buf, got, &wr, nullptr) || wr != got) { ok = false; break; }
+                    CryptHashData(h, (const BYTE*)buf, got, 0);
+                    have += got;
+                    gLtDlPct = (int)Imin(99, (int)((done + have) * 100 / ((unsigned long long)LT_MB << 20)));
+                }
+                if (ok && !have) ok = false;
+                if (ok && lf.sha256) {
+                    BYTE dig[32]; DWORD dl = 32; char hex[65] = "";
+                    if (CryptGetHashParam(h, HP_HASHVAL, dig, &dl, 0)) for (int k = 0; k < 32; k++) wsprintfA(hex + k * 2, "%02x", dig[k]);
+                    ok = !lstrcmpiA(hex, lf.sha256);   // (a damaged or wrong file is never used)
+                }
+                done += have;
+            }
+            if (h) CryptDestroyHash(h);
+            if (prov) CryptReleaseContext(prov, 0);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        }
+        if (r) WinHttpCloseHandle(r);
+        if (ok) ok = MoveFileExW(part, path, MOVEFILE_REPLACE_EXISTING) != FALSE;
+        if (!ok) DeleteFileW(part);
+    }
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    PostMessageW(gWnd, WM_APP + 25, ok ? 1 : 0, 0);
+    return 0;
+}
+static void LtDownload()
+{
+    if (gLtDl.exchange(1)) return;
+    gLtDlPct = 0;
+    HANDLE t = CreateThread(nullptr, 0, LtDownloadThread, nullptr, 0, nullptr);
+    if (t) CloseHandle(t); else gLtDl = 0;
+}
+// The thread: loads the model while it's wanted, translates what it's given, lets the model go when it isn't wanted
+static CRITICAL_SECTION gLtCs; static HANDLE gLtWake = nullptr, gLtTh = nullptr;
+static char gLtQ[4][1024]; static int gLtQN = 0;
+static std::atomic<bool> gLtWant{ false }, gLtLoaded{ false }, gLtLoading{ false };
+static std::atomic<unsigned> gLtLastMs{ 0 };
+static DWORD WINAPI LtThread(LPVOID)
+{
+    void* h = nullptr;
+    for (;;) {
+        WaitForSingleObject(gLtWake, 1000);
+        if (gLtWant.load() && !h && !gLtBroken) {
+            wchar_t dir[MAX_PATH]; LtDir(dir, MAX_PATH, nullptr);
+            SYSTEM_INFO si; GetSystemInfo(&si); const unsigned hc = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 4;
+            char err[300] = "";
+            gLtLoading = true;
+            h = lt_open(dir, hc >= 8 ? 4 : hc >= 4 ? (int)hc / 2 : 1, err, sizeof err);   // (as many threads as Whisper: room for games and the audio)
+            gLtLoading = false;
+            gLtLoaded = h != nullptr;
+            if (!h) { wchar_t* m = (wchar_t*)malloc(300 * sizeof(wchar_t)); if (m) { MultiByteToWideChar(CP_UTF8, 0, err, -1, m, 300); if (!PostMessageW(gWnd, WM_APP + 24, 2, (LPARAM)m)) free(m); } }
+        }
+        if (!gLtWant.load() && h) { lt_close(h); h = nullptr; gLtLoaded = false; }
+        for (;;) {                              // what's waiting
+            char in[1024]; bool got = false;
+            EnterCriticalSection(&gLtCs);
+            if (gLtQN) { memcpy(in, gLtQ[0], sizeof(in)); for (int i = 1; i < gLtQN; i++) memcpy(gLtQ[i - 1], gLtQ[i], sizeof(in)); gLtQN--; got = true; }
+            LeaveCriticalSection(&gLtCs);
+            if (!got) break;
+            if (!h) continue;                   // (not loaded: dropped, like a line said while the TTS voice was off)
+            static char out[2048];
+            const DWORD t0 = GetTickCount();
+            if (lt_translate(h, in, out, sizeof(out)) && out[0]) {
+                gLtLastMs = GetTickCount() - t0;
+                const int n = MultiByteToWideChar(CP_UTF8, 0, out, -1, nullptr, 0);
+                wchar_t* w = n > 0 ? (wchar_t*)malloc((size_t)n * sizeof(wchar_t)) : nullptr;
+                if (w) { MultiByteToWideChar(CP_UTF8, 0, out, -1, w, n); if (!PostMessageW(gWnd, WM_APP + 24, 1, (LPARAM)w)) free(w); }
+            }
+        }
+    }
+}
+static int TtsAccentByName(const wchar_t* n);
+static bool SpToDaNow() { return gLayoutNew && gSpToDa && gSpTts; }   // the TTS voice is on and says it in Danish
+static void LtTick()                            // (SpeechTick) load / let go, and ask once to download it
+{
+    const bool want = SpToDaNow() && gFeatSpeech && gRunning;
+    if (want && !LtHave()) {
+        gLtWant = false;
+        if (!gLtAsked && !gLtDl.load()) { gLtAsked = true; PostMessageW(gWnd, WM_APP + 26, 0, 0); }
+        return;
+    }
+    if (want == gLtWant.load()) return;
+    gLtWant = want;
+    if (want && !gLtTh) {
+        InitializeCriticalSection(&gLtCs);
+        gLtWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        gLtTh = CreateThread(nullptr, 0, LtThread, nullptr, 0, nullptr);
+        if (gLtTh) SetThreadPriority(gLtTh, THREAD_PRIORITY_BELOW_NORMAL);   // (games and the audio first)
+    }
+    if (gLtWake) SetEvent(gLtWake);
+}
+static void LtPush(const wchar_t* text)         // English for the thread (the oldest is dropped if it's 4 behind)
+{
+    if (!gLtTh || !gLtWake) return;
+    char u[1024]; WideCharToMultiByte(CP_UTF8, 0, text, -1, u, sizeof(u), nullptr, nullptr); u[sizeof(u) - 1] = 0;
+    EnterCriticalSection(&gLtCs);
+    if (gLtQN == 4) { for (int i = 1; i < 4; i++) memcpy(gLtQ[i - 1], gLtQ[i], sizeof(u)); gLtQN--; }
+    memcpy(gLtQ[gLtQN++], u, sizeof(u));
+    LeaveCriticalSection(&gLtCs);
+    SetEvent(gLtWake);
+}
+// ======================= end of Speak it in Danish =======================
+
 static bool SpeechWanted()
 {
     return gFeatSpeech && ((gSpCmdOn && gVcN > 0) || (gBlOn.load() && gBlWords[0]) || gSpTts || gMoOn.load() || (gFeatCaptions && gCapOn));
@@ -25483,6 +25647,7 @@ static void SpeechTick()                        // every 50 ms (PadTick): keep i
     }
     BlRetireTick();
     CapTick();
+    LtTick();                                   // (2.2.0)
     static DWORD lastShown = 0;                 // the page's status line (and the lists, which name channels and outputs)
     if (ShowingOld(PAGE_MIC, 4) && !gCompact && GetTickCount() - lastShown > 500) { lastShown = GetTickCount(); SpeechStatus(); BlOutsText(); }
 }
@@ -25546,7 +25711,7 @@ static int VcMatch(const wchar_t* text)         // which command was said (the l
     return best;
 }
 static void VoiceCmdRun(int i);
-static void TtsSay(const wchar_t* t);
+static void TtsSay(const wchar_t* t, int as = 0);
 struct SpWord { long long a, b; wchar_t t[32]; };
 static SpWord gSpLast[64]; static int gSpLastN = 0; static long long gSpLastT0 = -2;   // the last thing it heard, word by word (clock)
 static void SpeechResult(const WsResult* r)     // WM_APP + 21: what Whisper heard
@@ -25585,7 +25750,8 @@ static void SpeechResult(const WsResult* r)     // WM_APP + 21: what Whisper hea
         MultiByteToWideChar(CP_UTF8, 0, r->w[i].text, -1, w.t, 32);
     }
     if (gSpCmdOn && gVcN > 0) { const int c = VcMatch(text); if (c >= 0) VoiceCmdRun(c); }
-    if (gSpTts && !SpTrNow()) TtsSay(text);     // (2.1.0: translating, the English comes as kind 3)
+    if (gSpTts && SpToDaNow()) LtPush(text);    // (2.2.0: into Danish first, then the TTS voice: WM_APP + 24)
+    else if (gSpTts && !SpTrNow()) TtsSay(text);   // (2.1.0: translating, the English comes as kind 3)
     if (gMoOn.load()) MoPush(text, r->n > 0 ? (r->w[r->n - 1].b - r->w[0].a) / (double)RATE : 0.0);   // (1.70.0: as long as you took to say it)
     SpeechStatus();
 }
@@ -27478,19 +27644,19 @@ static void BugTrigMidi(wchar_t* o, int cap)
     int eq = 0; for (int k = 0; k < MAX_OUT; k++) eq += OutEqLive(k);
     BugAdd(o, cap, L"Output EQ / delay on: %d output(s)", eq);
 }
-static void TtsSay(const wchar_t* t)            // the TTS voice: one after another
+static void TtsSay(const wchar_t* t, int as)     // the TTS voice: one after another (as: the line is in that accent's language, 2.2.0)
 {
-    if (gTtsBusy) { if (gTtsQN < 4) lstrcpynW(gTtsQ[gTtsQN++], t, 600); return; }
-    gTtsQuiet = true; TtsSpeakText(t);
+    if (gTtsBusy) { if (gTtsQN < 4) { gTtsQAs[gTtsQN] = as; lstrcpynW(gTtsQ[gTtsQN++], t, 600); } return; }
+    gTtsQuiet = true; gTtsSpeakAs = as; TtsSpeakText(t); gTtsSpeakAs = 0;
 }
 static void TtsNextQueued()                     // (a line finished speaking)
 {
     gTtsQuiet = false;
     if (!gTtsQN) return;
-    wchar_t t[600]; lstrcpynW(t, gTtsQ[0], 600);
-    for (int i = 1; i < gTtsQN; i++) lstrcpynW(gTtsQ[i - 1], gTtsQ[i], 600);
+    wchar_t t[600]; lstrcpynW(t, gTtsQ[0], 600); const int as = gTtsQAs[0];
+    for (int i = 1; i < gTtsQN; i++) { lstrcpynW(gTtsQ[i - 1], gTtsQ[i], 600); gTtsQAs[i - 1] = gTtsQAs[i]; }
     gTtsQN--;
-    gTtsQuiet = true; TtsSpeakText(t);
+    gTtsQuiet = true; gTtsSpeakAs = as; TtsSpeakText(t); gTtsSpeakAs = 0;
 }
 // ---- the bleep key: from a little before you pressed it until you let go ----
 static int gBlKeySlot = -1;
@@ -27998,7 +28164,9 @@ static void SpeechStatus()
     const int st = gWs.state.load();
     if (!gFeatSpeech) t[0] = 0;
     else if (gWsDl.load() >= 0) swprintf(t, 400, L"Downloading the speech model (%ls, %d MB)... %d%%", WS_MODELS[gWsDl.load()].name, WS_MODELS[gWsDl.load()].mb, gWsDlPct.load());
+    else if (gLtDl.load()) swprintf(t, 400, L"Downloading the Danish translation model (%d MB)... %d%%", LT_MB, gLtDlPct.load());   // (2.2.0)
     else if (gWs.running.load() && st == 1) lstrcpyW(t, L"Loading the speech model...");
+    else if (gLtLoading.load()) lstrcpyW(t, L"Loading the Danish translation model...");
     else if (gWs.running.load() && gSpHeard[0]) {   // (a long sentence: its end, on two lines)
         const int n = lstrlenW(gSpHeard);
         if (n > 150) { const wchar_t* q = gSpHeard + n - 150; while (*q && *q != L' ') q++; swprintf(t, 400, L"Heard: ...%ls", q); }
@@ -28016,6 +28184,8 @@ static void SpeechBugInfo(wchar_t* o, int cap)
            WsModelHave(gWsModel) ? L"downloaded" : L"not downloaded", WsCpuOk() ? L"ok" : L"no AVX2", gWs.state.load(), gWs.passes.load(), gWs.lastMs.load(), gWs.threads);
     if (gSpTr) BugAdd(o, cap, L"Translating for the TTS voice: from %ls, %ls model (%ls)%ls", SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name,
                       WS_MODELS[3 + gWsTrModel].name, WsModelHave(3 + gWsTrModel) ? L"downloaded" : L"not downloaded", SpTrNow() ? L", on now" : L"");   // (2.1.0)
+    if (gSpToDa) BugAdd(o, cap, L"Speak it in Danish: model %ls, %ls, last %u ms%ls%ls", LtHave() ? L"downloaded" : L"not downloaded",
+                        gLtLoaded.load() ? L"loaded" : L"not loaded", gLtLastMs.load(), SpToDaNow() ? L", on now" : L"", gLtErr[0] ? gLtErr : L"");   // (2.2.0)
     BugAdd(o, cap, L"Morse voice: %ls, %ls, %d wpm, %d Hz, %d%%, your voice %ls, fastest %d%% (0 = no limit), %ls, playing at %d%%, %.1f s behind", gMoOn.load() ? L"on" : L"off",
            gMoSound.load() ? L"clicks" : L"beep", gMoWpm.load(), gMoHz.load(), gMoVolPc.load(), gMoMute ? L"muted" : L"heard", gMoMaxPc.load(),
            gMoPlayAll.load() ? L"plays every word" : L"skips when behind", gMoSpeedPc.load(), MoBehindS());
@@ -28043,6 +28213,10 @@ static void WsModelMenu()                       // Model: which (Fast / Good / B
         const bool haveT = WsModelHave(3 + gWsTrModel);
         wchar_t dt[80]; swprintf(dt, 80, haveT ? L"   %ls (translating) is downloaded" : L"   Download %ls (translating) now", WS_MODELS[3 + gWsTrModel].name);
         AppendMenuW(m, MF_STRING | (haveT || gWsDl.load() >= 0 ? MF_GRAYED : 0), 23, dt);
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);   // (2.2.0) English into Danish
+        const bool haveL = LtHave();
+        wchar_t dd[100]; swprintf(dd, 100, haveL ? L"Danish translation model (%d MB) is downloaded" : L"Download the Danish translation model (%d MB) now", LT_MB);
+        AppendMenuW(m, MF_STRING | (haveL || gLtDl.load() ? MF_GRAYED : 0), 24, dd);
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(m, MF_STRING, 11, L"Delete the downloaded models");
@@ -28061,16 +28235,23 @@ static void WsModelMenu()                       // Model: which (Fast / Good / B
         if (!WsModelHave(3 + gWsTrModel)) gWsAsked = false;
         SaveSettings(); SpeechApply();
     } else if (c == 23) WsDownload(3 + gWsTrModel);
+    else if (c == 24) LtDownload();             // (2.2.0)
     else if (c == 11) {
         if (MessageBoxW(gWnd, L"Delete the downloaded speech models? (Speech will ask to download one again when it's needed.)", L"Lag Effect - Speech", MB_YESNO | MB_ICONQUESTION) == IDYES) {
             if (gWs.running.load()) SpeechStop();
             for (int i = 0; i < WS_MODEL_N; i++) { wchar_t p[MAX_PATH]; WsModelPath(i, p, MAX_PATH); DeleteFileW(p); }
+            gLtWant = false; if (gLtWake) SetEvent(gLtWake);   // (2.2.0: the Danish model too, once its thread has let it go)
+            for (int w = 0; w < 50 && gLtLoaded.load(); w++) Sleep(20);
+            for (const LtFile& f : LT_FILES) { wchar_t p[MAX_PATH]; LtDir(p, MAX_PATH, f.name); DeleteFileW(p); }
+            { wchar_t p[MAX_PATH]; LtDir(p, MAX_PATH, nullptr); RemoveDirectoryW(p); }
             gWsAsked = true; SpeechStatus();
         }
     } else if (c == 12) {
         MessageBoxW(gWnd,
             L"Speech recognition: whisper.cpp (OpenAI's Whisper, run on this PC; nothing you say goes online). Models: Fast = tiny.en, "
             L"Good = base.en, Best = small.en (5-bit); for translating, tiny / base / small (every language), from huggingface.co/ggerganov/whisper.cpp, checked when downloaded.\n\n"
+            L"Speak it in Danish (English into Danish): CTranslate2 (MIT License, Copyright (c) 2019 OpenNMT) and SentencePiece (Apache License 2.0, Google) "
+            L"run quickmt-en-da (quickmt, CC BY 4.0: huggingface.co/quickmt/quickmt-en-da), on this PC.\n\n"
             L"whisper.cpp: MIT License, Copyright (c) 2023-2026 The ggml authors. Whisper models: MIT License, Copyright (c) 2022 OpenAI.\n\n"
             L"Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files "
             L"(the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, "
@@ -28087,7 +28268,7 @@ static void WsModelMenu()                       // Model: which (Fast / Good / B
 static void SpeechSave()                        // (SaveSettings)
 {
     SaveInt(L"speech_model", gWsModel);
-    SaveInt(L"tts_translate", gSpTr); IniSet(L"tts_translate_from", SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name); SaveInt(L"tts_translate_model", gWsTrModel);
+    SaveInt(L"tts_translate", gSpTr); SaveInt(L"tts_into_danish", gSpToDa); IniSet(L"tts_translate_from", SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name); SaveInt(L"tts_translate_model", gWsTrModel);
     SaveInt(L"voice_commands_on", gSpCmdOn); IniSet(L"voice_commands_prefix", gSpPrefix);
     SaveInt(L"voice_commands", gVcN);
     for (int i = 0; i < VC_MAX; i++) {
@@ -28107,6 +28288,7 @@ static void SpeechLoad()                        // (LoadSettings)
     gSpCmdOn = GetPrivateProfileIntW(L"settings", L"voice_commands_on", 0, gIni) != 0;
     gWsModel = Iclamp(GetPrivateProfileIntW(L"settings", L"speech_model", 1, gIni), 0, 2);
     gSpTr = GetPrivateProfileIntW(L"settings", L"tts_translate", 0, gIni) != 0;
+    gSpToDa = GetPrivateProfileIntW(L"settings", L"tts_into_danish", 0, gIni) != 0 && !gSpTr;   // (2.2.0)
     gWsTrModel = Iclamp(GetPrivateProfileIntW(L"settings", L"tts_translate_model", 2, gIni), 0, 2);
     { wchar_t ln[40]; GetPrivateProfileStringW(L"settings", L"tts_translate_from", L"Danish", ln, 40, gIni);
       gSpTrLang = 0; for (int i = 0; i < SP_LANG_N; i++) if (!lstrcmpiW(ln, SP_LANGS[i].name)) gSpTrLang = i; }
@@ -30549,7 +30731,7 @@ static void CreateUI()
         Ctl(L"STATIC", L"ms", 0, 398, 434, 24, 20, -1);
         Ctl(L"STATIC", L"Sound:", 0, 30, 466, 52, 20, IDC_BLSNDLBL);
         Ctl(L"BUTTON", L"Beep  \x25BE", WS_TABSTOP, 84, 460, 446, 28, IDC_BLSOUND);
-        AddSection(14, 502, 532, gLayoutNew ? 74 : 44, L"Talk for me");   // (1.70.0: the TTS voice and the Morse voice, one at a time; 2.1.0 New: + translating)
+        AddSection(14, 502, 532, gLayoutNew ? 100 : 44, L"Talk for me");   // (1.70.0: the TTS voice and the Morse voice, one at a time; 2.1.0 New: + translating)
         Ctl(L"BUTTON", L"TTS voice", BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 30, 518, 90, 20, IDC_SPTTS);
         { wchar_t kn[120]; FxKeyButtonText(SLOT_SPTTS, kn, 120); Ctl(L"BUTTON", kn, WS_TABSTOP, 122, 514, 92, 26, IDC_SPTTSKEY); }
         Ctl(L"BUTTON", L"Morse voice", BS_AUTOCHECKBOX | WS_TABSTOP, 228, 518, 104, 20, IDC_MORSEON);
@@ -30563,6 +30745,8 @@ static void CreateUI()
             for (int i = 0; i < SP_LANG_N; i++) SendDlgItemMessageW(gWnd, IDC_SPTRLANG, CB_ADDSTRING, 0, (LPARAM)SP_LANGS[i].name);
             SendDlgItemMessageW(gWnd, IDC_SPTRLANG, CB_SETCURSEL, Iclamp(gSpTrLang, 0, SP_LANG_N - 1), 0);
             Ctl(L"STATIC", L"into English (the TTS voice only)", 0, 272, 550, 258, 20, -1);
+            Ctl(L"BUTTON", L"Say it in Danish (you speak English: the TTS voice says it in Danish)", BS_AUTOCHECKBOX | WS_TABSTOP, 30, 576, 500, 20, IDC_SPTODA);   // (2.2.0)
+            CheckDlgButton(gWnd, IDC_SPTODA, gSpToDa ? BST_CHECKED : BST_UNCHECKED);
         }
         gBuildSub = -1; gBuildFeat = 0;
         SpCmdList(); BlOutsText(); SpActFill(); BlSoundText(); MoOptText();
@@ -31832,7 +32016,23 @@ static void OnCommand(int id, int code)
         return;
     }
     if (id == IDC_SPTTS)    { if (code == BN_CLICKED) SpTtsSet(Checked(id), false); return; }
-    if (id == IDC_SPTR)     { if (code == BN_CLICKED) { gSpTr = Checked(id); gWsBroken = false; gWsAsked = false; gSpRetryAt = 0; SaveSettings(); SpeechApply(); } return; }   // (2.1.0)
+    if (id == IDC_SPTR)     { if (code == BN_CLICKED) { gSpTr = Checked(id); if (gSpTr && gSpToDa) { gSpToDa = false; CheckDlgButton(gWnd, IDC_SPTODA, BST_UNCHECKED); }
+                                                        gWsBroken = false; gWsAsked = false; gSpRetryAt = 0; SaveSettings(); SpeechApply(); } return; }   // (2.1.0)
+    if (id == IDC_SPTODA)   {                   // (2.2.0) one or the other: translating into English, or into Danish
+        if (code == BN_CLICKED) {
+            gSpToDa = Checked(id);
+            if (gSpToDa && gSpTr) { gSpTr = false; CheckDlgButton(gWnd, IDC_SPTR, BST_UNCHECKED); }
+            gLtAsked = false; gLtBroken = false; gLtErr[0] = 0;
+            SaveSettings(); SpeechApply();
+            const int da = TtsAccentByName(L"Danish");
+            TtsEnsureListed();
+            if (gSpToDa && da > 0 && TtsVoiceFor(da) < 0 && !gVoiceInstalling
+                && MessageBoxW(gWnd, L"Saying it in Danish needs Windows' Danish voice, and it isn't installed yet.\n\nDownload and install it now? Windows will ask "
+                                     L"for permission, then it downloads in the background (usually a minute or two).", L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) == IDYES)
+                TtsInstallVoice(da);
+        }
+        return;
+    }
     if (id == IDC_SPTRLANG) { if (code == CBN_SELCHANGE) { gSpTrLang = Iclamp((int)SendDlgItemMessageW(gWnd, id, CB_GETCURSEL, 0, 0), 0, SP_LANG_N - 1); SaveSettings(); SpeechApply(); } return; }
     if (id == IDC_SPTTSKEY) { if (code == BN_CLICKED) BeginKeyCapture(gFxKeys[SLOT_SPTTS], id); return; }
     if (id == IDC_MORSEON)  { if (code == BN_CLICKED) MoSet(Checked(id), false); return; }   // (1.70.0)
@@ -33133,6 +33333,31 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
         else swprintf(q, 400, L"Speech uses Whisper, which runs on this PC (nothing you say goes online). Its model (%ls, %d MB) needs "
                               L"downloading once, from Hugging Face.\n\nDownload it now?", WS_MODELS[m].name, WS_MODELS[m].mb);
         if (MessageBoxW(h, q, L"Lag Effect - Speech", MB_YESNO | MB_ICONQUESTION) == IDYES) WsDownload(m);
+        SpeechStatus();
+        return 0;
+    }
+    case WM_APP + 24:                           // (2.2.0) Speak it in Danish: wParam 1 the Danish (lParam, to free), 2 it couldn't load (why)
+        if (l) {
+            if (w == 1 && gSpTts && SpToDaNow()) { lstrcpynW(gSpHeard, (const wchar_t*)l, 400); TtsSay((const wchar_t*)l, TtsAccentByName(L"Danish")); SpeechStatus(); }
+            else if (w == 2) {
+                lstrcpynW(gLtErr, (const wchar_t*)l, 300); gLtBroken = true;
+                wchar_t m[500]; swprintf(m, 500, L"The Danish translation model couldn't be loaded (%ls). Download it again: Speech > Model > Delete the downloaded models, then tick Say it in Danish.", gLtErr);
+                MessageBoxW(h, m, L"Lag Effect - Speech", MB_ICONWARNING);
+            }
+            free((void*)l);
+        }
+        return 0;
+    case WM_APP + 25:                           // (2.2.0) the Danish translation model finished downloading (wParam 1 ok)
+        gLtDl = 0;
+        if (!w) MessageBoxW(h, L"The Danish translation model couldn't be downloaded. Check your internet connection and try again (Speech > Model).", L"Lag Effect - Speech", MB_ICONWARNING);
+        else gLtBroken = false;
+        SpeechStatus();
+        return 0;
+    case WM_APP + 26: {                         // (2.2.0) Say it in Danish: its model isn't there yet: download it?
+        wchar_t q[500];
+        swprintf(q, 500, L"Saying it in Danish needs a translation model (quickmt English to Danish, %d MB). It runs on this PC "
+                         L"(nothing you say goes online) and needs downloading once, from Hugging Face.\n\nDownload it now?", LT_MB);
+        if (MessageBoxW(h, q, L"Lag Effect - Speech", MB_YESNO | MB_ICONQUESTION) == IDYES) LtDownload();
         SpeechStatus();
         return 0;
     }
