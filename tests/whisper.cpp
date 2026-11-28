@@ -55,8 +55,32 @@ static void feed(const short* x, size_t n)      // as fast as it's spoken: 20 ms
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
+static int translateTest(const char* model, const char* wav)   // (2.1.0) the translating model only (the TTS voice's English)
+{
+    FILE* f = fopen(wav, "rb"); if (!f) { printf("no %s\n", wav); return 1; }
+    fclose(f);
+    std::vector<short> pcm = loadWav16k(wav);
+    gSpW = 0; gSpRead = 0; gSpBaseW = 0; gSpT0 = T0; gSpStartReq = false; fed = T0;
+    static WsEngine E;
+    E.useEn = false; E.useTr = true; strcpy(E.modelTr, model); strcpy(E.lang, "en");   // (JFK speaks English: "translated" it stays the same words)
+    WsStart(E, "(no English model)", cb, nullptr);
+    for (int i = 0; i < 500 && E.running.load() && E.state.load() < 2; i++) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check("the translating model loads on its own (no English model)", E.running.load() && E.state.load() == 2);
+    feed(pcm.data(), pcm.size());
+    static std::vector<short> sil(16000 * 3, 0); feed(sil.data(), sil.size());
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    WsStop(E);
+    std::string all; int tr = 0, other = 0;
+    for (const Got& g : got) { if (g.r.kind == 3) { tr++; all += " "; all += g.r.text; } else other++; }
+    printf("  translated (%d results, %d of any other kind; %u passes, last %u ms):%s\n", tr, other, E.passes.load(), E.lastMs.load(), all.c_str());
+    check("only translated results (no quick guesses, no English-model text)", tr > 0 && other == 0);
+    check("the words come through: \"what your country can do for you\"", norm(all.c_str()).find("your country can do for you") != std::string::npos);
+    printf(fails ? "%d FAILED\n" : "all ok\n", fails);
+    return fails ? 1 : 0;
+}
 int main(int argc, char** argv)
 {
+    if (argc >= 4 && !strcmp(argv[1], "--translate")) return translateTest(argv[2], argv[3]);
     if (argc < 3) { printf("usage: whisper <model.bin> <jfk.wav>\n"); return 1; }
     FILE* f = fopen(argv[2], "rb"); if (!f) { printf("no %s\n", argv[2]); return 1; }
     std::vector<unsigned char> b; { unsigned char t[65536]; size_t n; while ((n = fread(t, 1, sizeof t, f)) > 0) b.insert(b.end(), t, t + n); } fclose(f);

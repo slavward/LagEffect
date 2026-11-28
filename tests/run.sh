@@ -75,6 +75,9 @@ if [ -n "${WHISPER_DIR:-}" ] && [ -n "${WHISPER_MODELS:-}" ]; then
   "$CXX" "${CF[@]}" -I "$W/include" -I "$W/ggml/include" -DAUDIO="\"$B/audio.inc\"" -DWS="\"$B/ws.inc\"" -o "$B/whisper" "$T/whisper.cpp" \
     "$W/build/src/libwhisper.a" "$W/build/ggml/src/libggml.a" "$W/build/ggml/src/libggml-cpu.a" "$W/build/ggml/src/libggml-base.a" "$B/rn.a" -lm -ldl
   for m in $WHISPER_MODELS; do run "Mic > Speech: Whisper on a real recording (JFK), $(basename "$m")" "$B/whisper" "$m" "$W/samples/jfk.wav" ${NOISE_CLIPS:-}; done
+  if [ -n "${WHISPER_TR_MODEL:-}" ]; then   # (2.1.0) translating for the TTS voice: the many-language model on its own
+    run "Speech: translating for the TTS voice, $(basename "$WHISPER_TR_MODEL")" "$B/whisper" --translate "$WHISPER_TR_MODEL" "$W/samples/jfk.wav"
+  fi
 else
   echo; echo "== (Whisper on a real recording: skipped, no WHISPER_DIR / WHISPER_MODELS)"
 fi
