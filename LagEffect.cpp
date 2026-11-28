@@ -10473,8 +10473,10 @@ static void ClipHistory(HWND anchor);
 static void SetClipBank(int b);
 static void DrawClipBank(DRAWITEMSTRUCT* d);
 static void ClipWaveTick();
+static void TtsReadyTick();
 static void PadTick()                           // every 50 ms: redraw pads that are playing or just stopped
 {
+    TtsReadyTick();                             // (2.2.0: the TTS voice's next line, when the last has finished)
     static bool was[SB_N];
     for (int i = 0; i < SB_N; i++) {
         bool now = gPads[i].playing;
@@ -15118,8 +15120,10 @@ static void TtsEnsureListed() { if (!gTtsListed) { TtsListVoices(); TtsFillVoice
 #define TTS_ALTS 4
 struct TtsJob { wchar_t text[600]; wchar_t xml[3000]; wchar_t voice[512]; int rate, pitch, room, srcRate; bool natural, split, vary; short* data; unsigned len; bool ok;
                 // (1.70.2) the accent's other voices to try if its first one won't speak, before Windows' default; what happened
-                wchar_t name[128], alt[TTS_ALTS][512], altName[TTS_ALTS][128], used[128], failed[300]; int nAlt; };
+                wchar_t name[128], alt[TTS_ALTS][512], altName[TTS_ALTS][128], used[128], failed[300]; int nAlt;
+                unsigned msVoice, msSpeak, msAfter; DWORD t0; bool warm; };   // (2.2.0) how long: getting the voice, speaking, after; warm = only load the voice
 static wchar_t gTtsLastUsed[128], gTtsLastFailed[300];   // (bug info) the last line: which voice spoke it, which wouldn't
+static unsigned gTtsLastMs[4];                  // (2.2.0, bug info) the last line: voice ready, spoken, after (resample...), and in all
 
 // Accents: your words read by a real Windows voice for that language / region (a Spanish (Mexico) voice reading
 // English sounds Mexican, and so on), at that accent's own pace (a little different every line), with some of
@@ -15406,10 +15410,53 @@ static void TtsRepitch(short*& d, unsigned& n, int semis)   // the whole line hi
 }
 
 // Band-limited (windowed-sinc, 32 taps) resampling to 48 kHz, then a peak limit: the speech never clips.
+// (2.2.0) The taps only depend on where between two source samples an output sample falls, and there are only
+// RATE / gcd(srcRate, RATE) of those (2 for 24 kHz voices, 320 for 22.05 kHz): they're worked out once per rate,
+// not with a sin and two cos per tap per sample (that took most of a second on a long line). Same sound.
+static unsigned TtsGcd(unsigned a, unsigned b) { while (b) { const unsigned t = a % b; a = b; b = t; } return a; }
 static void TtsResample(short*& d, unsigned& n, int srcRate)
 {
     if (!d || !n) return;
-    if (srcRate != RATE && srcRate > 0) {
+    const unsigned g = srcRate > 0 ? TtsGcd((unsigned)srcRate, RATE) : 1, phases = RATE / g;
+    if (srcRate != RATE && srcRate > 0 && phases <= 4096) {
+        const int T = 16;
+        static int tabRate = 0; static double* tab = nullptr;   // phases x 2T taps, each set already divided by its sum
+        if (tabRate != srcRate) {
+            free(tab); tab = (double*)malloc((size_t)phases * 2 * T * sizeof(double)); tabRate = tab ? srcRate : 0;
+            const double step = (double)srcRate / RATE;
+            const double fc = srcRate < RATE ? 0.5 * 0.92 : 0.5 / step * 0.92;
+            for (unsigned ph = 0; tab && ph < phases; ph++) {
+                const double frac = (double)ph / phases;           // (where it falls past source sample c)
+                double* w = tab + (size_t)ph * 2 * T; double wsum = 0;
+                for (int k = -T + 1; k <= T; k++) {
+                    const double x = frac - k;
+                    const double sx = fabs(x) < 1e-9 ? 2 * fc : sin(2 * 3.141592653589793 * fc * x) / (3.141592653589793 * x);
+                    const double wpos = (x + T) / (2.0 * T);
+                    const double bw = wpos <= 0 || wpos >= 1 ? 0 : 0.42 - 0.5 * cos(2 * 3.141592653589793 * wpos) + 0.08 * cos(4 * 3.141592653589793 * wpos);
+                    w[k + T - 1] = sx * bw; wsum += sx * bw;
+                }
+                for (int k = 0; k < 2 * T; k++) w[k] = wsum != 0 ? w[k] / wsum : 0;
+            }
+        }
+        if (tab) {
+            const unsigned long long m = (unsigned long long)n * RATE / (unsigned)srcRate;
+            short* o = (short*)HeapAlloc(GetProcessHeap(), 0, (size_t)m * sizeof(short));
+            if (!o) return;
+            for (unsigned long long i = 0; i < m; i++) {
+                const unsigned long long pos = i * (unsigned)srcRate;   // (in 1 / RATE source samples)
+                const long long c = (long long)(pos / RATE); const unsigned ph = (unsigned)(pos % RATE) / g;
+                const double* w = tab + (size_t)ph * 2 * T;
+                double acc = 0;
+                if (c - T + 1 >= 0 && c + T < (long long)n) { const short* s0 = d + (c - T + 1); for (int k = 0; k < 2 * T; k++) acc += s0[k] * w[k]; }
+                else for (int k = 0; k < 2 * T; k++) { const long long q = c - T + 1 + k; if (q >= 0 && q < (long long)n) acc += d[q] * w[k]; }
+                o[i] = (short)(acc > 32767 ? 32767 : acc < -32767 ? -32767 : acc);
+            }
+            HeapFree(GetProcessHeap(), 0, d);
+            d = o; n = (unsigned)m;
+            srcRate = RATE;                     // (done: skip the slow way below)
+        }
+    }
+    if (srcRate != RATE && srcRate > 0) {       // (a rate with too many in-between places: the original, slower way)
         const double step = (double)srcRate / RATE;                 // source samples per output sample
         const unsigned m = (unsigned)((double)n / step);
         short* o = (short*)HeapAlloc(GetProcessHeap(), 0, (size_t)m * sizeof(short));
@@ -15440,19 +15487,44 @@ static void TtsResample(short*& d, unsigned& n, int srcRate)
     }
 }
 
+// (2.2.0) The voices stay loaded on one TTS thread (TtsWorker): making a voice and switching it to a "Natural" one
+// took a second or more every line. The last three used are kept (each line's voice, an accent's, Windows' default).
+// Only the TTS thread touches them (they belong to its COM apartment).
+struct TtsVoiceSlot { wchar_t id[512]; ISpVoice* v; DWORD used; };
+static TtsVoiceSlot gTtsVc[3];
+static ISpVoice* TtsVoiceGet(const wchar_t* id)  // (the TTS thread) id "": Windows' default voice. nullptr: Windows won't
+{
+    for (TtsVoiceSlot& c : gTtsVc) if (c.v && !lstrcmpiW(c.id, id)) { c.used = GetTickCount(); return c.v; }
+    ISpVoice* v = nullptr;
+    if (FAILED(CoCreateInstance(kCLSID_SpVoice, nullptr, CLSCTX_ALL, kIID_ISpVoice, (void**)&v))) return nullptr;
+    if (id[0]) {                                // (1.70.2) if Windows won't switch to it, say so: it used to speak in the default voice
+        ISpObjectToken* tok = nullptr; bool set = false;
+        if (SUCCEEDED(CoCreateInstance(kCLSID_SpObjectToken, nullptr, CLSCTX_ALL, kIID_ISpObjectToken, (void**)&tok))) {
+            if (SUCCEEDED(tok->SetId(nullptr, id, FALSE)) && SUCCEEDED(v->SetVoice(tok))) set = true;
+            tok->Release();
+        }
+        if (!set) { v->Release(); return nullptr; }
+    }
+    TtsVoiceSlot* slot = &gTtsVc[0];            // (an empty slot, else the one used longest ago)
+    for (TtsVoiceSlot& c : gTtsVc) { if (!c.v) { slot = &c; break; } if (c.used - slot->used > 0x80000000u) slot = &c; }
+    if (slot->v) slot->v->Release();
+    lstrcpynW(slot->id, id, 512); slot->v = v; slot->used = GetTickCount();
+    return v;
+}
+static void TtsVoiceDrop(const wchar_t* id)      // (the TTS thread) it wouldn't speak: made afresh next time
+{
+    for (TtsVoiceSlot& c : gTtsVc) if (c.v && !lstrcmpiW(c.id, id)) { c.v->Release(); c.v = nullptr; c.id[0] = 0; }
+}
 static bool TtsRender(TtsJob* j, bool useVoice)
 {
     bool ok = false;
-    ISpVoice* v = nullptr; ISpStream* ss = nullptr; IStream* mem = nullptr;
-    if (FAILED(CoCreateInstance(kCLSID_SpVoice, nullptr, CLSCTX_ALL, kIID_ISpVoice, (void**)&v))) return false;
-    if (useVoice && j->voice[0]) {              // (1.70.2) if Windows won't switch to it, say so: it used to speak in the default voice
-        ISpObjectToken* tok = nullptr; bool set = false;
-        if (SUCCEEDED(CoCreateInstance(kCLSID_SpObjectToken, nullptr, CLSCTX_ALL, kIID_ISpObjectToken, (void**)&tok))) {
-            if (SUCCEEDED(tok->SetId(nullptr, j->voice, FALSE)) && SUCCEEDED(v->SetVoice(tok))) set = true;
-            tok->Release();
-        }
-        if (!set) { v->Release(); return false; }
-    }
+    ISpStream* ss = nullptr; IStream* mem = nullptr;
+    const wchar_t* vid = useVoice ? j->voice : L"";
+    const DWORD tv = GetTickCount();
+    ISpVoice* v = TtsVoiceGet(vid);
+    if (!v) return false;
+    j->msVoice = GetTickCount() - tv;
+    const DWORD ts = GetTickCount();
     // Taken at (about) the voice's own rate: Windows' converter up to 48 kHz just joins the dots, which sounds
     // crackly / harsh. TtsResample does it properly afterwards.
     const DWORD sr = j->srcRate > 0 ? (DWORD)j->srcRate : RATE;
@@ -15528,16 +15600,28 @@ static bool TtsRender(TtsJob* j, bool useVoice)
             if (src) GlobalUnlock(hg);
         }
     }
+    // (kept loaded for the next line; it holds this line's small stream until then: not pointed at the speakers)
     if (ss) { ss->Close(); ss->Release(); }
     if (mem) mem->Release();
-    v->Release();
+    if (!ok) TtsVoiceDrop(vid);
+    j->msSpeak = GetTickCount() - ts;
     return ok;
 }
 
-static DWORD WINAPI TtsThread(LPVOID arg)
+static void TtsRunJob(TtsJob* j)                // (the TTS thread) one line
 {
-    TtsJob* j = (TtsJob*)arg;
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (j->warm) {                              // (2.2.0) only get its voice ready: load it and say one word nowhere
+        ISpVoice* v = TtsVoiceGet(j->voice);
+        IStream* mem = nullptr; ISpStream* ss = nullptr;
+        WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 24000, 48000, 2, 16, 0 };
+        if (v && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem)) && SUCCEEDED(CoCreateInstance(kCLSID_SpStream, nullptr, CLSCTX_ALL, kIID_ISpStream, (void**)&ss))
+            && SUCCEEDED(ss->SetBaseStream(mem, kSPDFID_WaveFormatEx, &wf)) && SUCCEEDED(v->SetOutput(ss, TRUE)))
+            v->Speak(L"ok", SPF_DEFAULT | SPF_IS_NOT_XML, nullptr);
+        if (ss) { ss->Close(); ss->Release(); }
+        if (mem) mem->Release();
+        HeapFree(GetProcessHeap(), 0, j);
+        return;
+    }
     // Newer voices can refuse (an online one with no connection, one Windows won't hand to older apps): then the
     // accent's other voices, then Windows' default. j->used / j->failed say what happened.
     j->ok = TtsRender(j, true);
@@ -15551,12 +15635,48 @@ static DWORD WINAPI TtsThread(LPVOID arg)
         }
         if (!j->ok && TtsRender(j, false)) { j->ok = true; lstrcpynW(j->used, L"Windows' default voice", 128); }
     }
+    const DWORD ta = GetTickCount();
     if (j->ok) TtsResample(j->data, j->len, j->srcRate);
     if (j->ok) TtsRepitch(j->data, j->len, j->pitch);
     if (j->ok && j->natural) TtsHumanize(j->data, j->len, j->room);
-    CoUninitialize();
+    j->msAfter = GetTickCount() - ta;
     PostMessageW(gWnd, WM_TTS_DONE, 0, (LPARAM)j);
-    return 0;
+}
+// (2.2.0) The TTS thread: started with the first line, kept for the rest of the run (with its voices loaded)
+static HANDLE gTtsWake = nullptr;
+static TtsJob* volatile gTtsJobQ[4]; static volatile LONG gTtsJobN = 0;   // (a line, and up to three voices to warm)
+static CRITICAL_SECTION gTtsJobCs;
+static DWORD WINAPI TtsWorker(LPVOID)
+{
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    for (;;) {
+        MsgWaitForMultipleObjects(1, &gTtsWake, FALSE, INFINITE, QS_ALLINPUT);   // (a COM apartment: its messages too)
+        MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        for (;;) {
+            TtsJob* j = nullptr;
+            EnterCriticalSection(&gTtsJobCs);
+            if (gTtsJobN) { j = gTtsJobQ[0]; for (LONG i = 1; i < gTtsJobN; i++) gTtsJobQ[i - 1] = gTtsJobQ[i]; gTtsJobN--; }
+            LeaveCriticalSection(&gTtsJobCs);
+            if (!j) break;
+            TtsRunJob(j);
+        }
+    }
+}
+static bool TtsPost(TtsJob* j)                  // (any thread but the TTS one) hand it a line or a warm-up
+{
+    static HANDLE th = nullptr;
+    if (!th) {
+        InitializeCriticalSection(&gTtsJobCs);
+        gTtsWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        th = gTtsWake ? CreateThread(nullptr, 0, TtsWorker, nullptr, 0, nullptr) : nullptr;
+        if (!th) return false;
+    }
+    EnterCriticalSection(&gTtsJobCs);
+    const bool room = gTtsJobN < 4;
+    if (room) gTtsJobQ[gTtsJobN++] = j;
+    LeaveCriticalSection(&gTtsJobCs);
+    if (room) SetEvent(gTtsWake);
+    return room;
 }
 
 // ---- text to speech: voice settings window ----
@@ -15674,10 +15794,32 @@ static void TtsSpeakNow(const wchar_t* given)
     j->srcRate = realVoice ? 24000 : 22050;    // what the voices actually make (natural ones 24 kHz, older ones ~22 kHz)
     j->split = gTtsNatural; j->vary = gTtsNatural && !realVoice;   // sentence by sentence (see TtsRender)
     SetDlgItemTextW(gWnd, IDC_TTSSPEAK, L"Speaking...");
-    HANDLE t = CreateThread(nullptr, 0, TtsThread, j, 0, nullptr);
-    if (t) CloseHandle(t); else { HeapFree(GetProcessHeap(), 0, j); gTtsBusy = 0; SetDlgItemTextW(gWnd, IDC_TTSSPEAK, L"Speak"); }
+    j->t0 = GetTickCount();                     // (2.2.0: from here; OnTtsDone works out the whole time)
+    if (!TtsPost(j)) { HeapFree(GetProcessHeap(), 0, j); gTtsBusy = 0; SetDlgItemTextW(gWnd, IDC_TTSSPEAK, L"Speak"); }
 }
 
+static short* gTtsReady[3]; static unsigned gTtsReadyLen[3]; static int gTtsReadyN = 0;   // (2.2.0) made, waiting for the line before to finish
+static void TtsReadyTick()                      // (PadTick, every 50 ms) the next waiting line, once the one playing has finished
+{
+    if (!gTtsReadyN || gPads[TTS_SLOT].playing || gPads[TTS_SLOT].trigger) return;
+    PadSetData(TTS_SLOT, gTtsReady[0], gTtsReadyLen[0]);
+    for (int i = 1; i < gTtsReadyN; i++) { gTtsReady[i - 1] = gTtsReady[i]; gTtsReadyLen[i - 1] = gTtsReadyLen[i]; }
+    gTtsReadyN--;
+    gPads[TTS_SLOT].vol = gTtsVol;
+    gPads[TTS_SLOT].trigger = true;
+}
+static void TtsWarm(int as)                     // (2.2.0) load the voice the next line will use, now (as: an accent whose language it's in)
+{
+    if (!gWnd || !gTtsCount) return;
+    TtsJob* j = (TtsJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(TtsJob));
+    if (!j) return;
+    j->warm = true;
+    const int sel = (int)SendDlgItemMessageW(gWnd, IDC_TTSVOICE, CB_GETCURSEL, 0, 0);
+    if (sel > 0 && sel - 1 < gTtsCount) lstrcpynW(j->voice, gTtsIds[sel - 1], 512);
+    const int acc = as > 0 && as < TTS_ACCENT_N ? as : gTtsAccent;
+    if (acc > 0 && acc < TTS_ACCENT_N) { const int v = TtsVoiceFor(acc); if (v >= 0) lstrcpynW(j->voice, gTtsIds[v], 512); }
+    if (!TtsPost(j)) HeapFree(GetProcessHeap(), 0, j);
+}
 static void OnTtsDone(TtsJob* j)
 {
     lstrcpynW(gTtsLastUsed, j->ok ? j->used : L"nothing", 128); lstrcpynW(gTtsLastFailed, j->failed, 300);
@@ -15695,7 +15837,11 @@ static void OnTtsDone(TtsJob* j)
             MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_ICONINFORMATION);
         }
     }
-    if (j->ok) {
+    gTtsLastMs[0] = j->msVoice; gTtsLastMs[1] = j->msSpeak; gTtsLastMs[2] = j->msAfter; gTtsLastMs[3] = GetTickCount() - j->t0;   // (2.2.0)
+    if (j->ok && gTtsQuiet && (gPads[TTS_SLOT].playing || gPads[TTS_SLOT].trigger || gTtsReadyN)) {   // (2.2.0) the TTS voice's lines:
+        if (gTtsReadyN < 3) { gTtsReady[gTtsReadyN] = j->data; gTtsReadyLen[gTtsReadyN++] = j->len; j->data = nullptr; }   // the last one's still playing: this
+        else HeapFree(GetProcessHeap(), 0, j->data);                                                                     // one waits its turn (TtsReadyTick), not cut it off
+    } else if (j->ok) {
         PadSetData(TTS_SLOT, j->data, j->len);
         gPads[TTS_SLOT].vol = gTtsVol;
         gPads[TTS_SLOT].trigger = true;
@@ -27724,6 +27870,8 @@ static void MoSet(bool on, bool fromKey); static void MoVoiceApply(); static voi
 static void SpTtsSet(bool on, bool fromKey)
 {
     gSpTts = on;
+    if (on) TtsWarm(gLayoutNew && gSpToDa ? TtsAccentByName(L"Danish") : 0);   // (2.2.0: its voice loads while you start talking)
+    else { while (gTtsReadyN) HeapFree(GetProcessHeap(), 0, gTtsReady[--gTtsReadyN]); gTtsQN = 0; }   // (2.2.0: nothing left over plays)
     if (on && gMoOn.load()) MoSet(false, false);   // (1.70.0: one or the other)
     MoVoiceApply();
     if (gWnd) CheckDlgButton(gWnd, IDC_SPTTS, on ? BST_CHECKED : BST_UNCHECKED);
@@ -28221,6 +28369,8 @@ static void SpeechBugInfo(wchar_t* o, int cap)
            WsModelHave(gWsModel) ? L"downloaded" : L"not downloaded", WsCpuOk() ? L"ok" : L"no AVX2", gWs.state.load(), gWs.passes.load(), gWs.lastMs.load(), gWs.threads);
     if (gSpTr) BugAdd(o, cap, L"Translating for the TTS voice: from %ls, %ls model (%ls)%ls", SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name,
                       WS_MODELS[3 + gWsTrModel].name, WsModelHave(3 + gWsTrModel) ? L"downloaded" : L"not downloaded", SpTrNow() ? L", on now" : L"");   // (2.1.0)
+    BugAdd(o, cap, L"TTS, the last line: voice ready %u ms, spoken %u ms, after %u ms, %u ms in all (from Speak / the sentence's end to its sound)",
+           gTtsLastMs[0], gTtsLastMs[1], gTtsLastMs[2], gTtsLastMs[3]);   // (2.2.0)
     if (gSpToDa) BugAdd(o, cap, L"Speak it in Danish: model %ls, %ls, last %u ms%ls%ls", LtHave() ? L"downloaded" : L"not downloaded",
                         gLtLoaded.load() ? L"loaded" : L"not loaded", gLtLastMs.load(), SpToDaNow() ? L", on now" : L"", gLtErr[0] ? gLtErr : L"");   // (2.2.0)
     BugAdd(o, cap, L"Morse voice: %ls, %ls, %d wpm, %d Hz, %d%%, your voice %ls, fastest %d%% (0 = no limit), %ls, playing at %d%%, %.1f s behind", gMoOn.load() ? L"on" : L"off",
@@ -32061,6 +32211,7 @@ static void OnCommand(int id, int code)
             if (gSpToDa && gSpTr) { gSpTr = false; CheckDlgButton(gWnd, IDC_SPTR, BST_UNCHECKED); }
             gLtAsked = false; gLtBroken = false; gLtErr[0] = 0;
             SaveSettings(); SpeechApply();
+            if (gSpToDa && gSpTts) TtsWarm(TtsAccentByName(L"Danish"));   // (2.2.0)
             const int da = TtsAccentByName(L"Danish");
             TtsEnsureListed();
             if (gSpToDa && da > 0 && TtsVoiceFor(da) < 0 && !gVoiceInstalling
@@ -32331,6 +32482,7 @@ static void OnCommand(int id, int code)
     if (id == IDC_CLIPFX)      { gClipsFx = Checked(id); return; }
     if (id == IDC_CLIPAUTOTRIM){ gClipAutoTrim = Checked(id); return; }
     if (id == IDC_TTSSPEAK)    { if (code == BN_CLICKED) TtsSpeak(); return; }
+    if (id == IDC_TTSTEXT && code == EN_SETFOCUS) TtsWarm(0);   // (2.2.0: the voice loads while you type; nothing else changes)
     if (id == IDC_TTSMORE) { if (code == BN_CLICKED) TtsSettingsOpen(); return; }
     if (id == IDC_TTSVOL) {
         if (!gUiReady) return;
