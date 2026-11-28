@@ -25612,12 +25612,14 @@ static void WsDownload(int m)
 // huggingface.co/quickmt, pinned to one commit) is six files in Models\quickmt-en-da, downloaded once and checked.
 // It's loaded (8-bit) on its own thread while it's wanted, and let go when it isn't (it's ~100 MB in memory).
 extern "C" { void* lt_open(const wchar_t* dir, int threads, char* err, int errcap); int lt_translate(void* h, const char* in, char* out, int cap); void lt_close(void* h); }
-struct LtFile { const wchar_t* name; const char* sha256; int mb; };   // sha256 nullptr: a small file (the pinned commit is what's checked)
+struct LtFile { const wchar_t* name; const char* sha256; int mb; };   // every file SHA-256 checked (and from one pinned commit)
 static const LtFile LT_FILES[6] = {
     { L"model.bin",              "dfdd52ec90e4661131251f5a8a15882c2774df6a7a9970c3298b1c938f5b9681", 410 },
     { L"src.spm.model",          "8eda8069d07624408f632a155bbfb6db9794b8bb7bdbc9040c8ec16d499b6ef2", 1 },
     { L"tgt.spm.model",          "688ecf3cf51d2cf7497720ba36e5f3c6bdfea75630c2c2c8afcf8a0de3580d06", 1 },
-    { L"config.json", nullptr, 0 }, { L"source_vocabulary.json", nullptr, 1 }, { L"target_vocabulary.json", nullptr, 1 },
+    { L"config.json",            "66edc5d58ceb812a41b4b784497001f815c35400884f40984b19de29e1bc3d69", 0 },   // (the small ones: from CI's download, 2026-11-28)
+    { L"source_vocabulary.json", "cb5836edb74463d5121d1749b595c13a362f3f9e9884f0dab6b4331baf5bd342", 1 },
+    { L"target_vocabulary.json", "a9aea37694333361a05b6c707eeb7d5531366d0a3531718bc0717c26ec1dd7a3", 1 },
 };
 #define LT_REPO   L"/quickmt/quickmt-en-da/resolve/b1a33496e6b053217f8eed476f9e43a6cfe92fb7/"
 #define LT_MB     413

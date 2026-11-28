@@ -50,7 +50,8 @@ jobs:
         run: |
           git clone -q --depth 1 --branch v4.9.1 --recurse-submodules --shallow-submodules https://github.com/OpenNMT/CTranslate2 "$RUNNER_TEMP/ct2"
           cmake -S "$RUNNER_TEMP/ct2" -B "$RUNNER_TEMP/ct2/b" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWITH_MKL=OFF -DWITH_RUY=ON \
-            -DOPENMP_RUNTIME=NONE -DBUILD_CLI=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 > /dev/null
+            -DOPENMP_RUNTIME=NONE -DBUILD_CLI=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-march=x86-64 -mtune=generic" > /dev/null   # (this compiler assumes AVX2 by default: the plain kernels wouldn't be built)
           cmake --build "$RUNNER_TEMP/ct2/b" -j 4 > /dev/null
           git clone -q --depth 1 --branch v0.2.0 https://github.com/google/sentencepiece "$RUNNER_TEMP/spm"
           cmake -S "$RUNNER_TEMP/spm" -B "$RUNNER_TEMP/spm/b" -DCMAKE_BUILD_TYPE=Release -DSPM_ENABLE_SHARED=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
