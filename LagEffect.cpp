@@ -8213,6 +8213,7 @@ static void StkRefresh(const RECT* also)        // pictures on top changed: re-c
 #define TIMER_MIXMETER 43
 #define TIMER_VST      44                      // plugins: only runs while Plugins is on in Settings > Features
 #define TIMER_SCROLLFIT 45                     // (1.90.0, New) the window was resized: which boxes fit, again
+#define TIMER_DLNOTE   46                      // (2.2.0) take away the notification's own tray icon after a while
 #define TIMER_CLAP0    200                     // .. +CLAP_TIMERS: timers that CLAP plugins asked for
 #define CLAP_TIMERS    24
 #define WM_VST_WAKE    (WM_APP + 60)           // a plugin asked for the window's thread
@@ -16184,6 +16185,7 @@ static void AppRestart()
     ShellExecuteW(nullptr, L"open", exe, gWantRunning ? L"--updated --resume" : L"--updated", nullptr, SW_SHOWNORMAL);
     PostMessageW(gWnd, WM_CLOSE, 0, 0);
 }
+static void DlNotify(const wchar_t* title, const wchar_t* text);   // (2.2.0, below with the tray)
 static void OnVoiceInstalled(DWORD code, int accent)
 {
     gVoiceInstalling = false;
@@ -16199,9 +16201,10 @@ static void OnVoiceInstalled(DWORD code, int accent)
     if (v >= 0) {
         if (gTtsAccent == accent) { SendDlgItemMessageW(gWnd, IDC_TTSVOICE, CB_SETCURSEL, v + 1, 0); lstrcpynW(gTtsVoice, gTtsNames[v], 128); }
         wsprintfW(m, L"The %s voice is installed: the %s accent is ready.", a.voiceName, a.name);
-        MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_ICONINFORMATION);
+        DlNotify(L"Voice installed", m);         // (2.2.0: a notification, not a box to click away)
     } else if (code == 0) {
         wsprintfW(m, L"Windows installed the %s voice. Lag Effect needs a restart to start using it.\n\nRestart Lag Effect now?", a.voiceName);
+        { wchar_t n[200]; wsprintfW(n, L"The %s voice is installed. Lag Effect needs a restart to use it.", a.voiceName); DlNotify(L"Voice installed", n); }   // (2.2.0: seen even from the tray)
         if (MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) == IDYES) AppRestart();
     } else {
         wsprintfW(m, L"Windows couldn't install the %s voice (no internet, or Windows Update is blocked on this PC).\n\n"
@@ -22749,8 +22752,10 @@ static void ToTray()
     ShowWindow(gWnd, SW_HIDE);
 }
 
+static void DlNoteIconGone();
 static void RemoveTray()
 {
+    DlNoteIconGone();                           // (2.2.0: a notification's own icon goes too: closing, updating, back from the tray)
     if (!gInTray) return;
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
@@ -22766,6 +22771,38 @@ static void FromTray()
     ShowWindow(gWnd, SW_SHOW);
     ShowWindow(gWnd, SW_RESTORE);
     SetForegroundWindow(gWnd);
+}
+
+// (2.2.0) A Windows notification (bottom right, and kept in the notification centre) when something finishes downloading
+// or installing in the background: it shows even with Lag Effect hidden in the tray. It needs a tray icon: the tray's
+// own if it's there, else one of its own (uID 2) for as long as the notification is up. Clicking it opens Lag Effect.
+static bool gDlNoteIcon = false;
+static void DlNotify(const wchar_t* title, const wchar_t* text)
+{
+    if (!gWnd) return;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = gWnd;
+    nid.uID = gInTray ? 1 : 2;
+    nid.uFlags = NIF_INFO | NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = gIcon;
+    lstrcpynW(nid.szTip, L"Lag Effect", 128);
+    lstrcpynW(nid.szInfoTitle, title, 64);
+    lstrcpynW(nid.szInfo, text, 256);
+    nid.dwInfoFlags = NIIF_USER;                // (Lag Effect's own icon)
+    if (gInTray) { Shell_NotifyIconW(NIM_MODIFY, &nid); return; }
+    if (!Shell_NotifyIconW(gDlNoteIcon ? NIM_MODIFY : NIM_ADD, &nid)) return;
+    gDlNoteIcon = true;
+    SetTimer(gWnd, TIMER_DLNOTE, 30000, nullptr);   // (if Windows never says the notification went)
+}
+static void DlNoteIconGone()
+{
+    KillTimer(gWnd, TIMER_DLNOTE);
+    if (!gDlNoteIcon) return;
+    NOTIFYICONDATAW nid = {}; nid.cbSize = sizeof(nid); nid.hWnd = gWnd; nid.uID = 2;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    gDlNoteIcon = false;
 }
 
 static bool SongModeOn();
@@ -33156,6 +33193,7 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
             }
         }
         else if (w == TIMER_KEY) PollKeyCapture();
+        else if (w == TIMER_DLNOTE) DlNoteIconGone();
         else if (w == TIMER_SCROLLFIT) { KillTimer(h, TIMER_SCROLLFIT); if (!gMoving) Layout(); else SetTimer(h, TIMER_SCROLLFIT, 200, nullptr); }
         else if (w == TIMER_CLEANUP) { if (!gMoving) { CleanupOldExe(); VoiceProgressTick(); } }
         else if (w == TIMER_FXKEYS) PollFxKeys();
@@ -33350,7 +33388,7 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_APP + 25:                           // (2.2.0) the Danish translation model finished downloading (wParam 1 ok)
         gLtDl = 0;
         if (!w) MessageBoxW(h, L"The Danish translation model couldn't be downloaded. Check your internet connection and try again (Speech > Model).", L"Lag Effect - Speech", MB_ICONWARNING);
-        else gLtBroken = false;
+        else { gLtBroken = false; DlNotify(L"Download finished", L"The Danish translation model is ready: Say it in Danish can start."); }
         SpeechStatus();
         return 0;
     case WM_APP + 26: {                         // (2.2.0) Say it in Danish: its model isn't there yet: download it?
@@ -33364,7 +33402,13 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_APP + 22: {                         // Mic > Speech: a model finished downloading (wParam 1 ok, lParam which)
         const int m = (int)l; gWsDl = -1;
         if (!w) { wchar_t t[200]; swprintf(t, 200, L"The speech model (%ls) couldn't be downloaded. Check your internet connection and try again (Model > Download).", WS_MODELS[Iclamp(m, 0, WS_MODEL_N - 1)].name); MessageBoxW(h, t, L"Lag Effect - Speech", MB_ICONWARNING); }
-        else { gWsBroken = false; gSpRetryAt = 0; }
+        else {
+            gWsBroken = false; gSpRetryAt = 0;
+            wchar_t t[200];                     // (2.2.0)
+            if (m >= 3) swprintf(t, 200, L"The translating model (%ls, %d MB) is ready: the TTS voice can translate into English.", WS_MODELS[Iclamp(m, 0, WS_MODEL_N - 1)].name, WS_MODELS[Iclamp(m, 0, WS_MODEL_N - 1)].mb);
+            else swprintf(t, 200, L"The speech model (%ls, %d MB) is ready.", WS_MODELS[Iclamp(m, 0, WS_MODEL_N - 1)].name, WS_MODELS[Iclamp(m, 0, WS_MODEL_N - 1)].mb);
+            DlNotify(L"Download finished", t);
+        }
         SpeechStatus();
         return 0;
     }
@@ -33541,8 +33585,9 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
         if ((w & 0xFFF0) == SC_MINIMIZE) { ToTray(); return 0; }   // minimize goes to the tray
         break;
     case WM_TRAY:
-        if (l == WM_LBUTTONUP || l == WM_LBUTTONDBLCLK) FromTray();
+        if (l == WM_LBUTTONUP || l == WM_LBUTTONDBLCLK || l == NIN_BALLOONUSERCLICK) FromTray();   // (2.2.0: or its notification, clicked)
         else if (l == WM_RBUTTONUP) TrayMenu();
+        if (w == 2 && (l == NIN_BALLOONTIMEOUT || l == NIN_BALLOONHIDE || l == NIN_BALLOONUSERCLICK)) DlNoteIconGone();   // (its own icon: done)
         return 0;
     case WM_SETTINGCHANGE:
         if (gThemeMode == THEME_SYSTEM && l && lstrcmpW((LPCWSTR)l, L"ImmersiveColorSet") == 0) ApplyTheme();
