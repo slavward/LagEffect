@@ -15178,6 +15178,12 @@ static const TtsSwap SW_MEM[] = {
     { L"hi", { L"hey", L"howdy" } }, { L"very", { L"mighty", L"real" } }, { L"friend", { L"buddy", L"darlin'" } },
     { L"yes", { L"yes sir", L"yeah", L"sure enough" } }, { L"isn't", { L"ain't" } }, { L"great", { L"mighty fine" } },
     { L"good", { L"real good", L"fine" } } };
+static const TtsSwap SW_DK[] = {               // (2.1.0) Danish
+    { L"thank you very much", { L"tusind tak", L"mange tak" } }, { L"thank you", { L"tak", L"mange tak" } }, { L"thanks", { L"tak", L"tak skal du have" } },
+    { L"hello", { L"hej", L"hej med dig", L"goddag" } }, { L"hi", { L"hej", L"hejsa" } }, { L"yes", { L"ja", L"jo", L"jep" } }, { L"no", { L"nej", L"næ" } },
+    { L"friend", { L"makker", L"ven" } }, { L"goodbye", { L"farvel", L"hej hej" } }, { L"bye", { L"hej hej", L"vi ses" } },
+    { L"cozy", { L"hyggeligt" } }, { L"cosy", { L"hyggeligt" } }, { L"great", { L"fedt", L"super" } }, { L"cool", { L"fedt" } },
+    { L"cheers", { L"skål" } }, { L"oh no", { L"åh nej", L"av" } }, { L"see you", { L"vi ses" } } };
 #define SWN(a) a, (int)(sizeof(a) / sizeof(a[0]))
 static const TtsAccent TTS_ACCENTS[] = {
     { L"No accent", 0, 0, 0, nullptr, nullptr, 0, nullptr, 0, {}, {} },
@@ -15203,6 +15209,8 @@ static const TtsAccent TTS_ACCENTS[] = {
       { L"", L"يلا، ", L"والله، ", L"شو، ", L"" }, { L".", L"، يا حبيبي.", L"، والله.", L".", L"." } },
     { L"Arabic", 0x0401, 0x0C01, 0x01, L"Arabic (Saudi Arabia)", L"ar-SA", 0, SWN(SW_AR),
       { L"", L"يلا، ", L"والله، ", L"طيب، ", L"" }, { L".", L"، يا صديقي.", L"، إن شاء الله.", L".", L"." } },
+    { L"Danish", 0x0406, 0, 0x06, L"Danish", L"da-DK", 0, SWN(SW_DK),   // (2.1.0; appended: tts_accent is an index)
+      { L"", L"Nå, ", L"Altså, ", L"Okay, ", L"" }, { L".", L", ikke?", L", ja.", L", hva'?", L"." } },
 };
 #undef SWN
 #define TTS_ACCENT_N ((int)(sizeof(TTS_ACCENTS) / sizeof(TTS_ACCENTS[0])))
@@ -15225,6 +15233,7 @@ static const struct { const wchar_t* accent; const wchar_t* names[6]; } TTS_PREF
     { L"Russian",  { L"Dmitry", L"Svetlana" } },
     { L"Syrian",   { L"Laith", L"Amany" } },
     { L"Arabic",   { L"Hamed", L"Zariyah" } },
+    { L"Danish",   { L"Jeppe", L"Christel", L"Helle" } },   // (2.1.0)
 };
 static bool TtsIsOnline(const wchar_t* name) { return wcsstr(name, L" Online") != nullptr; }   // (Edge's voices: need the internet)
 // (1.70.2) Every voice that fits the accent, best first: its favourite natural voices downloaded to this PC (Narrator's),
@@ -30818,8 +30827,9 @@ static void CreateUI()
         SendMessageW(te, EM_SETCUEBANNER, TRUE, (LPARAM)L"Type, then Enter");
         SendMessageW(te, EM_LIMITTEXT, 500, 0);
         HWND ta = Ctl(L"COMBOBOX", L"", COMBO, 212, 457, 104, 400, IDC_TTSACCENT);
-        for (int i = 0; i < TTS_ACCENT_N; i++) SendMessageW(ta, CB_ADDSTRING, 0, (LPARAM)TTS_ACCENTS[i].name);
-        gTtsAccent = Iclamp(gTtsAccent, 0, TTS_ACCENT_N - 1);
+        const int accN = gLayoutNew ? TTS_ACCENT_N : TTS_ACCENT_N - 1;   // (2.1.0: Danish, the last, in New only)
+        for (int i = 0; i < accN; i++) SendMessageW(ta, CB_ADDSTRING, 0, (LPARAM)TTS_ACCENTS[i].name);
+        gTtsAccent = Iclamp(gTtsAccent, 0, accN - 1);
         SendMessageW(ta, CB_SETCURSEL, gTtsAccent, 0);
         SendMessageW(ta, CB_SETDROPPEDWIDTH, SC(180), 0);
         HWND tv = Ctl(L"COMBOBOX", L"", COMBO, 322, 457, 104, 300, IDC_TTSVOICE);
