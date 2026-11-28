@@ -7263,6 +7263,7 @@ static int     gTtsVol = 100;                     // text-to-speech volume (%)
 static int     gTtsRate = 0, gTtsPitch = 0;       // speed (-10..10, on top of the accent's), pitch (semitones)
 static int     gTtsRoom = 35, gTtsPause = 100;    // room sound (%), pauses between sentences (%)
 static bool    gTtsNatural = true;                // per-sentence pace / pitch, warmth, room, even level
+static bool    gTtsLocalOnly = false;             // (2.2.0, New) downloaded voices only: Windows' online ones aren't listed or used
 static bool    gVoiceInstalling = false;          // Windows is installing a voice for an accent
 static int     gVoicePct = -1;                    // how far (from DISM's own progress; -1 = not known yet)
 static DWORD   gVoiceStart = 0;                   // when it started (for the time shown until DISM reports)
@@ -7531,6 +7532,7 @@ static void LoadSettings()
     gTtsRate = Iclamp(INI_INT(L"tts_speed", 0), -10, 10); gTtsPitch = Iclamp(INI_INT(L"tts_pitch", 0), -12, 12);
     gTtsRoom = Iclamp(INI_INT(L"tts_room", 35), 0, 100); gTtsPause = Iclamp(INI_INT(L"tts_pauses", 100), 0, 300);
     gTtsNatural = INI_INT(L"tts_natural", 1) != 0;
+    gTtsLocalOnly = INI_INT(L"tts_downloaded_only", 0) != 0;   // (2.2.0)
     gEchoStyle = Iclamp(INI_INT(L"fx_echo_style", 0), 0, ECHO_N - 1);
     gHarmStyle = Iclamp(INI_INT(L"fx_harm_style", 0), 0, HARM_N - 1);
     gBeatSync  = INI_INT(L"beat_sync", 0) != 0;
@@ -8487,7 +8489,7 @@ static void SaveSettings()
     for (int c = 0; c < CH_MAX; c++)  { wchar_t key[24]; wsprintfW(key, L"ch_%d_width", c);  SaveInt(key, gChW[c]); }
     for (int k = 0; k < MAX_OUT; k++) { wchar_t key[24]; wsprintfW(key, L"out_%d_width", k); SaveInt(key, gOutW[k]); }
     SaveInt(L"tts_speed", gTtsRate); SaveInt(L"tts_pitch", gTtsPitch); SaveInt(L"tts_room", gTtsRoom);
-    SaveInt(L"tts_pauses", gTtsPause); SaveInt(L"tts_natural", gTtsNatural);
+    SaveInt(L"tts_pauses", gTtsPause); SaveInt(L"tts_natural", gTtsNatural); SaveInt(L"tts_downloaded_only", gTtsLocalOnly);
     SaveInt(L"fx_echo_style", gEchoStyle);
     SaveInt(L"fx_harm_style", gHarmStyle);
     SaveInt(L"beat_sync", gBeatSync); SaveInt(L"bpm", gBpm); SaveInt(L"beat_division", gBeatDiv);
@@ -15073,6 +15075,7 @@ static void TtsEnum(VoiceList& v)               // every installed voice (any th
 }
 static bool TtsIsNatural(const wchar_t* name) { return wcsstr(name, L"Natural") || wcsstr(name, L"Neural") || wcsstr(name, L"Online"); }
 static bool gTtsListed = false;                  // the voice list has been read (it's read in the background at startup)
+static bool TtsIsOnline(const wchar_t* name);
 static void TtsAdopt(const VoiceList& v)        // (natural-sounding voices first: accents pick them before older ones)
 {
     int o = 0;
@@ -15080,6 +15083,7 @@ static void TtsAdopt(const VoiceList& v)        // (natural-sounding voices firs
         for (int i = 0; i < v.count; i++) {
             const bool nat = TtsIsNatural(v.names[i]), en = (v.lang[i] & 0x3FF) == 0x09;
             if ((pass == 0 && !(nat && en)) || (pass == 1 && !(nat && !en)) || (pass == 2 && nat)) continue;
+            if (gLayoutNew && gTtsLocalOnly && TtsIsOnline(v.names[i])) continue;   // (2.2.0: downloaded voices only)
             memcpy(gTtsNames[o], v.names[i], sizeof(gTtsNames[o])); memcpy(gTtsIds[o], v.ids[i], sizeof(gTtsIds[o]));
             gTtsLang[o] = v.lang[i]; o++;
         }
@@ -15699,6 +15703,20 @@ static LRESULT CALLBACK TtsDlgProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 return 0;
             }
         if (id == 30) { gTtsNatural = IsDlgButtonChecked(h, 30) == BST_CHECKED; return 0; }
+        if (id == 33) {                         // (2.2.0) downloaded voices only: the list again, without (or with) the online ones
+            gTtsLocalOnly = IsDlgButtonChecked(h, 33) == BST_CHECKED; SaveSettings();
+            TtsListVoices(); TtsFillVoices();
+            if (gTtsAccent > 0) { const int v = TtsVoiceFor(gTtsAccent); if (v >= 0) { SendDlgItemMessageW(gWnd, IDC_TTSVOICE, CB_SETCURSEL, v + 1, 0); lstrcpynW(gTtsVoice, gTtsNames[v], 128); } }
+            if (gTtsLocalOnly) {                // (what's left, so it's clear what speaks)
+                int nat = 0; for (int i = 0; i < gTtsCount; i++) if (TtsIsNatural(gTtsNames[i])) nat++;
+                wchar_t m[400];
+                swprintf(m, 400, L"Only voices on this PC are used now: %d in all, %d of them natural (realistic).%ls", gTtsCount, nat,
+                         nat ? L"" : L"\n\nFor realistic voices that work offline, use \"Add natural voices to this PC...\" (Windows' Narrator voices).");
+                MessageBoxW(h, m, L"Lag Effect - Text to speech", MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        if (id == 34) { ShellExecuteW(nullptr, L"open", L"ms-settings:easeofaccess-narrator", nullptr, nullptr, SW_SHOWNORMAL); return 0; }   // (2.2.0: Narrator > natural voices > Add)
         if (id == 31) { TtsSpeakText(L"Hello! This is how I sound now. Does that sound better?"); return 0; }
         if (id == 32) {                         // back to how it started
             gTtsVol = 100; gTtsRate = 0; gTtsPitch = 0; gTtsRoom = 35; gTtsPause = 100; gTtsNatural = true;
@@ -15732,7 +15750,7 @@ static void TtsSettingsOpen()
     if (!reg) { WNDCLASSW wc = {}; wc.lpfnWndProc = TtsDlgProc; wc.hInstance = gInst; wc.hIcon = gIcon; wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
                 wc.lpszClassName = L"LagTtsSettings"; RegisterClassW(&wc); reg = true; }
     RECT pr; GetWindowRect(gWnd, &pr);
-    RECT r = { 0, 0, SC(330), SC(258) }; DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT r = { 0, 0, SC(330), SC(gLayoutNew ? 320 : 258) }; DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU;   // (2.2.0 New: + downloaded voices only)
     AdjustWindowRect(&r, st, FALSE);
     int ww = r.right - r.left, wh = r.bottom - r.top;
     gTtsDlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"LagTtsSettings", L"Text to speech - voice", st,
@@ -15752,6 +15770,12 @@ static void TtsSettingsOpen()
     HWND nat = mk(L"BUTTON", L"Natural sound (pace, warmth, room, even level)", BS_AUTOCHECKBOX | WS_TABSTOP, 14, y + 2, 310, 22, 30);
     CheckDlgButton(gTtsDlg, 30, gTtsNatural ? BST_CHECKED : BST_UNCHECKED); (void)nat;
     y += 34;
+    if (gLayoutNew) {                           // (2.2.0) no online voices: quicker, and nothing goes over the internet
+        mk(L"BUTTON", L"Downloaded voices only (no online ones)", BS_AUTOCHECKBOX | WS_TABSTOP, 14, y + 2, 310, 22, 33);
+        CheckDlgButton(gTtsDlg, 33, gTtsLocalOnly ? BST_CHECKED : BST_UNCHECKED);
+        mk(L"BUTTON", L"Add natural voices to this PC...", WS_TABSTOP, 14, y + 28, 220, 26, 34);
+        y += 62;
+    }
     mk(L"BUTTON", L"Test", WS_TABSTOP, 14, y, 90, 28, 31);
     mk(L"BUTTON", L"Reset", WS_TABSTOP, 110, y, 90, 28, 32);
     mk(L"BUTTON", L"Close", WS_TABSTOP | BS_DEFPUSHBUTTON, 226, y, 90, 28, IDOK);
