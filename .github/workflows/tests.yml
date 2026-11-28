@@ -44,6 +44,32 @@ jobs:
             echo "$f: LagEffect.cpp has $want, the file is $got"; [ "$want" = "$got" ]
           done
 
+      # (2.2.0) Speak it in Danish: CTranslate2 4.9.1 (Ruy, no MKL) and SentencePiece 0.2.0, built as the exe has them, and
+      # the English-to-Danish model from the commit LagEffect.cpp downloads, checked against its SHA-256s
+      - name: Get CTranslate2 and SentencePiece and build them
+        run: |
+          git clone -q --depth 1 --branch v4.9.1 --recurse-submodules --shallow-submodules https://github.com/OpenNMT/CTranslate2 "$RUNNER_TEMP/ct2"
+          cmake -S "$RUNNER_TEMP/ct2" -B "$RUNNER_TEMP/ct2/b" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWITH_MKL=OFF -DWITH_RUY=ON \
+            -DOPENMP_RUNTIME=NONE -DBUILD_CLI=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-march=x86-64 -mtune=generic" > /dev/null   # (this compiler assumes AVX2 by default: the plain kernels wouldn't be built)
+          cmake --build "$RUNNER_TEMP/ct2/b" -j 4 > /dev/null
+          git clone -q --depth 1 --branch v0.2.0 https://github.com/google/sentencepiece "$RUNNER_TEMP/spm"
+          cmake -S "$RUNNER_TEMP/spm" -B "$RUNNER_TEMP/spm/b" -DCMAKE_BUILD_TYPE=Release -DSPM_ENABLE_SHARED=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-include cstdint" > /dev/null   # (0.2.0 leaves out <cstdint>; newer GCC wants it)
+          cmake --build "$RUNNER_TEMP/spm/b" -j 4 --target sentencepiece-static > /dev/null
+
+      - name: Download the English-to-Danish model and check it
+        run: |
+          base=$(grep -o 'LT_REPO *L"[^"]*"' LagEffect.cpp | grep -o '"[^"]*"' | tr -d '"')
+          mkdir -p "$RUNNER_TEMP/enda"
+          for f in model.bin src.spm.model tgt.spm.model config.json source_vocabulary.json target_vocabulary.json; do
+            curl -sSfL -o "$RUNNER_TEMP/enda/$f" "https://huggingface.co$base$f"
+            got=$(sha256sum "$RUNNER_TEMP/enda/$f" | cut -d' ' -f1)
+            want=$(grep -o "L\"$f\", *\"[0-9a-f]*\"" LagEffect.cpp | grep -o "[0-9a-f]\{64\}" || true)
+            echo "$f: $(stat -c %s "$RUNNER_TEMP/enda/$f") bytes, SHA-256 $got${want:+ (LagEffect.cpp has $want)}"
+            if [ -n "$want" ]; then [ "$want" = "$got" ]; fi
+          done
+
       # Laughing / coughing / breathing (ESC-50, CC BY-NC 3.0, test use only): Whisper mustn't make up words from them
       - name: Download sounds that aren't speech
         run: |
@@ -64,6 +90,9 @@ jobs:
           WHISPER_DIR: ${{ runner.temp }}/whisper.cpp
           WHISPER_MODELS: ${{ runner.temp }}/ggml-tiny.en-q5_1.bin ${{ runner.temp }}/ggml-base.en-q5_1.bin
           WHISPER_TR_MODEL: ${{ runner.temp }}/ggml-base-q5_1.bin
+          CT2_DIR: ${{ runner.temp }}/ct2
+          SPM_DIR: ${{ runner.temp }}/spm
+          TRANSLATE_MODEL: ${{ runner.temp }}/enda
           NOISE_DIR: ${{ runner.temp }}/esc
           MSG: ${{ github.event.head_commit.message || github.event.pull_request.title }}
         run: |

@@ -58,6 +58,29 @@ jobs:
           if ($libs.Count -lt 4) { Get-Content wb.log -Tail 80; throw "whisper.cpp libraries missing" }
           ($libs | ForEach-Object { '"' + $_.FullName + '"' }) -join ' ' | Out-File -Encoding ascii -NoNewline wlibs.txt
 
+      # Speak it in Danish (2.2.0): CTranslate2 4.9.1 (MIT licence) with its Ruy backend (no MKL), and SentencePiece 0.2.0
+      # (Apache 2.0), as static libraries with the static C runtime. Only translate.cpp (C++17) uses them.
+      - name: Get CTranslate2 4.9.1 and SentencePiece 0.2.0 and build them
+        shell: pwsh
+        run: |
+          git clone -q --depth 1 --branch v4.9.1 --recurse-submodules --shallow-submodules https://github.com/OpenNMT/CTranslate2 ct2
+          cmake -S ct2 -B ctb -DBUILD_SHARED_LIBS=OFF -DWITH_MKL=OFF -DWITH_RUY=ON -DOPENMP_RUNTIME=NONE -DBUILD_CLI=OFF `
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" *> ctb.log
+          if ($LASTEXITCODE) { Get-Content ctb.log -Tail 80; exit 1 }
+          cmake --build ctb --config Release -j 4 *>> ctb.log
+          if ($LASTEXITCODE) { Get-Content ctb.log -Tail 120; exit 1 }
+          git clone -q --depth 1 --branch v0.2.0 https://github.com/google/sentencepiece spm
+          cmake -S spm -B spb -DSPM_ENABLE_SHARED=OFF -DSPM_ENABLE_MSVC_MT_BUILD=ON -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" *> spb.log
+          if ($LASTEXITCODE) { Get-Content spb.log -Tail 80; exit 1 }
+          cmake --build spb --config Release --target sentencepiece-static -j 4 *>> spb.log
+          if ($LASTEXITCODE) { Get-Content spb.log -Tail 120; exit 1 }
+          $libs = @(Get-ChildItem ctb -Recurse -Filter *.lib | Where-Object { $_.FullName -match '\\Release\\' }) + @(Get-ChildItem spb -Recurse -Filter sentencepiece*.lib | Where-Object { $_.FullName -match '\\Release\\' })
+          $libs | ForEach-Object { $_.FullName + "  " + $_.Length }
+          if (-not ($libs | Where-Object { $_.Name -eq 'ctranslate2.lib' })) { Get-Content ctb.log -Tail 80; throw "ctranslate2.lib missing" }
+          if (-not ($libs | Where-Object { $_.Name -like 'sentencepiece*' })) { Get-Content spb.log -Tail 80; throw "sentencepiece lib missing" }
+          ($libs | ForEach-Object { '"' + $_.FullName + '"' }) -join "`r`n" | Out-File -Encoding ascii ltlibs.rsp   # (one per line: too long for set /p)
+
       # RNNoise 0.2 (1.60.0, Mic > Noise suppression's "New" model): its release, checked against its SHA-256. Built with
       # every name prefixed rn2_ (rnnoise2/names.h) so it links next to 0.1.1, with its own run-time pick of SSE4.1 / AVX2.
       - name: Get RNNoise 0.2
@@ -99,7 +122,8 @@ jobs:
           cl %D2% /D__SSSE3__ /D__SSE4_1__ %R2%\x86\nnet_sse4_1.c >> build.log 2>&1 || (type build.log & exit /b 1)
           cl %D2% /arch:AVX2 %R2%\x86\nnet_avx2.c >> build.log 2>&1 || (type build.log & exit /b 1)
           rc /nologo LagEffect.rc >> build.log 2>&1 || (type build.log & exit /b 1)
-          cl /nologo /O2 /MT /utf-8 /EHsc /W3 /D_USE_MATH_DEFINES /I rnnoise\include /I vst3 /I clap\include /I whisper.cpp\include /I whisper.cpp\ggml\include /I qrcodegen\c LagEffect.cpp qrcodegen\c\qrcodegen.c %RN% rn2\*.obj LagEffect.res %WLIBS% /link /SUBSYSTEM:WINDOWS /OUT:LagEffect.exe >> build.log 2>&1 || (type build.log & exit /b 1)
+          cl /nologo /c /O2 /MT /utf-8 /EHsc /std:c++17 /W3 /I ct2\include /I spm\src translate.cpp >> build.log 2>&1 || (type build.log & exit /b 1)
+          cl /nologo /O2 /MT /utf-8 /EHsc /W3 /D_USE_MATH_DEFINES /I rnnoise\include /I vst3 /I clap\include /I whisper.cpp\include /I whisper.cpp\ggml\include /I qrcodegen\c LagEffect.cpp qrcodegen\c\qrcodegen.c %RN% rn2\*.obj translate.obj LagEffect.res %WLIBS% @ltlibs.rsp /link /SUBSYSTEM:WINDOWS /OUT:LagEffect.exe >> build.log 2>&1 || (type build.log & exit /b 1)
           type build.log
 
       - name: Check the exe

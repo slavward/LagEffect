@@ -81,6 +81,16 @@ if [ -n "${WHISPER_DIR:-}" ] && [ -n "${WHISPER_MODELS:-}" ]; then
 else
   echo; echo "== (Whisper on a real recording: skipped, no WHISPER_DIR / WHISPER_MODELS)"
 fi
+# (2.2.0) Speak it in Danish: translate.cpp with CTranslate2 + SentencePiece and the real English-to-Danish model (tests.yml builds them)
+if [ -n "${CT2_DIR:-}" ] && [ -n "${SPM_DIR:-}" ] && [ -n "${TRANSLATE_MODEL:-}" ]; then
+  "$CXX" -O2 -std=c++17 -w -I "$CT2_DIR/include" -I "$SPM_DIR/src" -c translate.cpp -o "$B/lt.o"
+  CT2_LIBS=$(find "$CT2_DIR/b/third_party" -name "*.a" | tr '\n' ' ')
+  "$CXX" -O2 -std=c++17 -w -o "$B/translate" "$T/translate.cpp" "$B/lt.o" "$CT2_DIR/b/libctranslate2.a" $CT2_LIBS $CT2_LIBS "$SPM_DIR/b/src/libsentencepiece.a" -lpthread
+  run "Speak it in Danish: English into Danish (quickmt-en-da)" "$B/translate" "$TRANSLATE_MODEL" \
+      "Hello, how are you? I am going to play a game with my friends tonight." ${TRANSLATE_EXPECT:-hej hvordan spil venner}
+else
+  echo; echo "== (Speak it in Danish: skipped, no CT2_DIR / SPM_DIR / TRANSLATE_MODEL)"
+fi
 run "extra outputs don't run dry" "$B/outputs"
 run "short device names" "$B/names"
 run "Streamer.bot plain commands: macro, plugin (1.67.0)" "$B/plain"
