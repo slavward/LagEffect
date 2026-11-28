@@ -15879,6 +15879,7 @@ static void TtsWarm(int as)                     // (2.2.0) load the voice the ne
     if (!TtsPost(j)) HeapFree(GetProcessHeap(), 0, j);
 }
 static void TtsInstallVoice(int accent);   // (2.2.1, below)
+static bool TtsAskInstall(int accent, const wchar_t* question);   // (2.2.2, below)
 static void OnTtsDone(TtsJob* j)
 {
     lstrcpynW(gTtsLastUsed, j->ok ? j->used : L"nothing", 128); lstrcpynW(gTtsLastFailed, j->failed, 300);
@@ -15913,7 +15914,7 @@ static void OnTtsDone(TtsJob* j)
             swprintf(m, 700, L"The %ls voices Windows lists here are online ones, and they wouldn't speak (each try took a few seconds), so Windows' "
                              L"default voice read it, without the accent.\n\nInstall Windows' own %ls voice on this PC? It works offline and starts at once. "
                              L"Windows will ask for permission, then it downloads in the background (usually a minute or two).", a.name, a.voiceName);
-            if (MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) == IDYES) TtsInstallVoice(j->acc);
+            TtsAskInstall(j->acc, m);           // (2.2.2: or, installed and waiting for Windows, says so)
         }
     }
     if (j->ok && gTtsQuiet && (gPads[TTS_SLOT].playing || gPads[TTS_SLOT].trigger || gTtsReadyN)) {   // (2.2.0) the TTS voice's lines:
@@ -16367,6 +16368,39 @@ static DWORD WINAPI VoiceInstallWait(LPVOID arg)
     HeapFree(GetProcessHeap(), 0, vi);
     return 0;
 }
+// (2.2.2) Windows can say a voice installed (DISM 0 / 3010) before it shows up: it often needs Windows itself restarted.
+// Remembered per language (INI voice_installed_<tag> = DISM's code + 1), so picking the accent again explains that
+// instead of offering the same install again (it looped: install, "restart Lag Effect", the same question).
+static void VoiceIniKey(int accent, wchar_t* k, int cap) { swprintf(k, cap, L"voice_installed_%ls", TTS_ACCENTS[accent].tag ? TTS_ACCENTS[accent].tag : L""); }
+static bool TtsInstallPending(int accent)       // Windows said yes, but the voice still isn't there
+{
+    if (accent <= 0 || accent >= TTS_ACCENT_N || !TTS_ACCENTS[accent].tag) return false;
+    wchar_t k[64]; VoiceIniKey(accent, k, 64);
+    if (GetPrivateProfileIntW(L"settings", k, 0, gIni) <= 0) return false;
+    TtsEnsureListed();
+    if (TtsVoiceFor(accent) >= 0) { WritePrivateProfileStringW(L"settings", k, nullptr, gIni); return false; }   // (it's there now)
+    return true;
+}
+static void TtsPendingMsg(int accent)
+{
+    const TtsAccent& a = TTS_ACCENTS[accent];
+    wchar_t m[800];
+    swprintf(m, 800, L"Windows has installed the %ls voice, but it isn't available yet: Windows usually needs to restart to finish it "
+                     L"(restart your PC, not just Lag Effect). After that, the %ls accent uses it.\n\n"
+                     L"Yes: open Windows' speech settings, to see if it's listed under \"Manage voices\".\n"
+                     L"No: install it again.", a.voiceName, a.name);
+    const int r = MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_YESNOCANCEL | MB_ICONINFORMATION);
+    if (r == IDYES) ShellExecuteW(nullptr, L"open", L"ms-settings:speech", nullptr, nullptr, SW_SHOWNORMAL);
+    else if (r == IDNO) { wchar_t k[64]; VoiceIniKey(accent, k, 64); WritePrivateProfileStringW(L"settings", k, nullptr, gIni); TtsInstallVoice(accent); }
+}
+static bool TtsAskInstall(int accent, const wchar_t* question)   // the question, or (installed, waiting for Windows) the explanation
+{
+    if (accent <= 0 || accent >= TTS_ACCENT_N || gVoiceInstalling) return false;
+    if (TtsInstallPending(accent)) { TtsPendingMsg(accent); return false; }
+    if (MessageBoxW(gWnd, question, L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+    TtsInstallVoice(accent);
+    return true;
+}
 static void TtsInstallVoice(int accent)
 {
     if (accent <= 0 || accent >= TTS_ACCENT_N || gVoiceInstalling) return;
@@ -16428,6 +16462,7 @@ static void OnVoiceInstalled(DWORD code, int accent)
     KillTimer(gWnd, TIMER_VOICEPROG);           // (2.2.1)
     ShowWindow(GetDlgItem(gWnd, IDC_VOICEPROG), SW_HIDE);
     DeleteFileW(gVoiceLog);
+    const DWORD raw = code;
     if (code == 3010) code = 0;                 // DISM: installed, Windows restart "suggested"
     SetDlgItemTextW(gWnd, IDC_TTSSPEAK, gTtsBusy ? L"Speaking..." : L"Speak"); FitOne(GetDlgItem(gWnd, IDC_TTSSPEAK));
     TtsListVoices();
@@ -16439,10 +16474,10 @@ static void OnVoiceInstalled(DWORD code, int accent)
         if (gTtsAccent == accent) { SendDlgItemMessageW(gWnd, IDC_TTSVOICE, CB_SETCURSEL, v + 1, 0); lstrcpynW(gTtsVoice, gTtsNames[v], 128); }
         wsprintfW(m, L"The %s voice is installed: the %s accent is ready.", a.voiceName, a.name);
         DlNotify(L"Voice installed", m);         // (2.2.0: a notification, not a box to click away)
-    } else if (code == 0) {
-        wsprintfW(m, L"Windows installed the %s voice. Lag Effect needs a restart to start using it.\n\nRestart Lag Effect now?", a.voiceName);
-        { wchar_t n[200]; wsprintfW(n, L"The %s voice is installed. Lag Effect needs a restart to use it.", a.voiceName); DlNotify(L"Voice installed", n); }   // (2.2.0: seen even from the tray)
-        if (MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) == IDYES) AppRestart();
+    } else if (code == 0) {                     // (2.2.2) Windows said yes, but it isn't listed yet (the list was just read again): Windows needs a restart
+        wchar_t k[64]; VoiceIniKey(accent, k, 64); SaveInt(k, (int)raw + 1);
+        { wchar_t n[200]; wsprintfW(n, L"The %s voice is installed. Restart your PC to finish it.", a.voiceName); DlNotify(L"Voice installed", n); }
+        TtsPendingMsg(accent);
     } else {
         wsprintfW(m, L"Windows couldn't install the %s voice (no internet, or Windows Update is blocked on this PC).\n\n"
                      L"You can add it yourself: Settings > Time & language > Speech > Manage voices > Add voices.\n\nOpen the speech settings?", a.voiceName);
@@ -32307,10 +32342,9 @@ static void OnCommand(int id, int code)
             if (gSpToDa && gSpTts) TtsWarm(TtsAccentByName(L"Danish"));   // (2.2.0)
             const int da = TtsAccentByName(L"Danish");
             TtsEnsureListed();
-            if (gSpToDa && da > 0 && TtsVoiceFor(da) < 0 && !gVoiceInstalling
-                && MessageBoxW(gWnd, L"Saying it in Danish needs Windows' Danish voice, and it isn't installed yet.\n\nDownload and install it now? Windows will ask "
-                                     L"for permission, then it downloads in the background (usually a minute or two).", L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) == IDYES)
-                TtsInstallVoice(da);
+            if (gSpToDa && da > 0 && TtsVoiceFor(da) < 0 && !gVoiceInstalling)
+                TtsAskInstall(da, L"Saying it in Danish needs Windows' Danish voice, and it isn't installed yet.\n\nDownload and install it now? Windows will ask "
+                                  L"for permission, then it downloads in the background (usually a minute or two).");
         }
         return;
     }
@@ -32597,7 +32631,7 @@ static void OnCommand(int id, int code)
                              L"Download and install it now? Windows will ask for permission, then it downloads in the "
                              L"background (usually a minute or two). Until then the accent's words are used with your current voice.",
                           a.name, a.voiceName);
-                if (MessageBoxW(gWnd, m, L"Lag Effect - Text to speech", MB_YESNO | MB_ICONQUESTION) == IDYES) TtsInstallVoice(gTtsAccent);
+                TtsAskInstall(gTtsAccent, m);   // (2.2.2: or, installed and waiting for Windows, says so)
             }
         }
         return;
