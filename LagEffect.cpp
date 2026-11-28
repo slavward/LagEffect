@@ -6399,6 +6399,18 @@ static void BlSoundText(); static void BlFilesLoad(); static void BlRetireTick()
 static const int BL_DELAYS[5] = { 0, 1000, 1500, 2000, 3000 };
 // ---- the engine (Whisper since 1.58.0) ----
 static int gWsModel = 1;                        // 0 Fast (tiny.en), 1 Good (base.en), 2 Best (small.en)
+static bool gSpTr = false;                      // (2.1.0, New) the TTS voice says what you say translated into English
+static int  gSpTrLang = 0;                      // (2.1.0) which language you speak: SP_LANGS
+static int  gWsTrModel = 2;                     // (2.1.0) the translating model: 0 Fast, 1 Good, 2 Best (WS_MODELS[3 + this])
+struct SpLang { const char* code; const wchar_t* name; };
+static const SpLang SP_LANGS[] = {              // (2.1.0) Whisper's codes; Danish first (asked for), then by name
+    { "da", L"Danish" }, { "ar", L"Arabic" }, { "zh", L"Chinese" }, { "cs", L"Czech" }, { "nl", L"Dutch" }, { "fi", L"Finnish" },
+    { "fr", L"French" }, { "de", L"German" }, { "el", L"Greek" }, { "hi", L"Hindi" }, { "hu", L"Hungarian" }, { "id", L"Indonesian" },
+    { "it", L"Italian" }, { "ja", L"Japanese" }, { "ko", L"Korean" }, { "no", L"Norwegian" }, { "pl", L"Polish" }, { "pt", L"Portuguese" },
+    { "ro", L"Romanian" }, { "ru", L"Russian" }, { "es", L"Spanish" }, { "sv", L"Swedish" }, { "th", L"Thai" }, { "tr", L"Turkish" },
+    { "uk", L"Ukrainian" }, { "vi", L"Vietnamese" },
+};
+#define SP_LANG_N (int)(sizeof(SP_LANGS) / sizeof(SP_LANGS[0]))
 static bool SpeechRunning();
 static wchar_t gSpEngine[128] = L"", gSpErr[300] = L"", gSpHeard[400] = L"";
 static DWORD gSpRetryAt = 0; static bool gSpErrShown = false;
@@ -8740,6 +8752,8 @@ enum { PAGE_MAIN = 0, PAGE_MIC = 1, PAGE_FX = 2, PAGE_SOUND = 3, PAGE_CLIPS = 4,
 #define IDC_NCTRIG    4894
 #define IDC_NCMIDI    4895
 #define IDC_NCWHEEL   4896                      // (1.90.2, New) Settings > Controls: the mouse wheel changes settings
+#define IDC_SPTR      4986                      // (2.1.0, New) Speech > TTS & Morse > Talk for me: translate for the TTS voice
+#define IDC_SPTRLANG  4987
 #define IDC_TWOCOL    4985                      // (2.0.0, New) Settings > General > Window: two columns when wide
 #define IDC_HSTARHINT 4980                      // (1.92.2) Home > Starred: "nothing starred yet"
 #define IDC_HMETER    4990                      // (1.91.0, New) Home: your mic's level
@@ -16477,6 +16491,10 @@ static void AddTips()
     TipId(IDC_SPTTS, L"Your own voice is muted; what you say is typed out by Whisper and spoken by the voice set in "
                      L"Soundboard > Text to speech (Windows' default voice if that's not set). Each sentence plays after you finish it.");
     TipId(IDC_SPTTSKEY, L"A hotkey that switches the TTS voice on and off (right-click clears it).");
+    TipId(IDC_SPTR, L"Speak another language: the TTS voice says it in English. Whisper translates it on this PC (its own model, "
+                    L"downloaded once: Best is the one to use). It speaks when you finish a sentence, a second or so later. "
+                    L"Bleep, captions, Morse and voice commands still listen in English.");
+    TipId(IDC_SPTRLANG, L"The language you speak.");
     TipId(IDC_MORSEON, L"What you say is typed out by Whisper and played as Morse code where your voice plays. It speeds up to keep up with you, "
                        L"up to 2x your speed (change that in its settings: faster keeps up better but sounds like clicks), and skips to your "
                        L"newest sentence when it's still behind (or plays every word, if you pick that). Live captions show "
@@ -25026,7 +25044,7 @@ static void DrawBbView(DRAWITEMSTRUCT* d)       // a light per drum: lit when yo
 struct WsWord { char text[48]; long long a, b; float p; };   // a word, where it is on the audio clock (gAudT frames), how sure (0-1)
 static void (*gWsSegDebug)(const char* text, float noSpeech, float avgP, float minP, bool final) = nullptr;   // (tests: every segment)
 static bool gWsNoFilter = false;                // (tests: everything Whisper says, to compare with the filter)
-struct WsResult { int kind; int n; WsWord w[96]; char text[1024]; int ms; };   // kind 0 a quick guess, 1 final, 2 an error (text)
+struct WsResult { int kind; int n; WsWord w[96]; char text[1024]; int ms; };   // kind 0 a quick guess, 1 final, 2 an error (text), 3 final, translated into English (2.1.0)
 typedef void (*WsCallback)(const WsResult* r, void* user);
 struct WsEngine {
     whisper_context* ctx = nullptr;
@@ -25038,13 +25056,18 @@ struct WsEngine {
     std::atomic_flag pm = ATOMIC_FLAG_INIT; char prompt[600] = "";   // words to expect (your command phrases); pm guards it
     WsCallback cb = nullptr; void* user = nullptr;
     std::atomic<unsigned> passes{ 0 }, lastMs{ 0 };
+    // (2.1.0) translating for the TTS voice: a second, many-language model; the final text of each stretch also goes through it,
+    // told the language you speak, and comes back in English (kind 3). Set before WsStart; useEn false = that model only.
+    whisper_context* ctxTr = nullptr;
+    bool useEn = true, useTr = false;
+    char modelTr[1024] = "", lang[8] = "da";
 };
 static void WsLogQuiet(enum ggml_log_level, const char*, void*) {}
 static bool WsAbort(void* u) { return ((WsEngine*)u)->quit.load(); }
-static void WsPass(WsEngine& E, const std::vector<float>& a, long long clock0, bool final)
+static void WsPass(WsEngine& E, whisper_context* wctx, const std::vector<float>& a, long long clock0, bool final, bool tr = false)
 {
     whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-    p.n_threads = E.threads; p.translate = false; p.language = "en"; p.detect_language = false;
+    p.n_threads = E.threads; p.translate = tr; p.language = tr ? E.lang : "en"; p.detect_language = false;
     p.no_context = true; p.single_segment = false; p.no_timestamps = false; p.token_timestamps = true;
     p.print_special = p.print_progress = p.print_realtime = p.print_timestamps = false;
     p.suppress_blank = true; p.suppress_nst = true;
@@ -25056,34 +25079,34 @@ static void WsPass(WsEngine& E, const std::vector<float>& a, long long clock0, b
     while (E.pm.test_and_set(std::memory_order_acquire)) {}
     memcpy(prompt, E.prompt, sizeof(prompt));
     E.pm.clear(std::memory_order_release);
-    p.initial_prompt = prompt[0] ? prompt : nullptr;
+    p.initial_prompt = prompt[0] && !tr ? prompt : nullptr;   // (your command phrases: English, so not when translating)
     p.abort_callback = WsAbort; p.abort_callback_user_data = &E;
     std::vector<float> pad(a); pad.resize(a.size() + WS_RATE / 4, 0.0f);   // (a little silence after: the last word isn't cut)
     const unsigned long long t0 = RcdMs();
     E.state = 4;
-    const int rc = whisper_full(E.ctx, p, pad.data(), (int)pad.size());
+    const int rc = whisper_full(wctx, p, pad.data(), (int)pad.size());
     E.state = 3;
     const unsigned ms = (unsigned)(RcdMs() - t0);
     E.lastMs = ms; E.passes++;
     if (rc != 0 || E.quit.load()) return;
-    static WsResult r; r.kind = final ? 1 : 0; r.n = 0; r.text[0] = 0; r.ms = (int)ms;
+    static WsResult r; r.kind = tr ? 3 : final ? 1 : 0; r.n = 0; r.text[0] = 0; r.ms = (int)ms;
     size_t tl = 0;
-    const int ns = whisper_full_n_segments(E.ctx);
-    const whisper_token eot = whisper_token_eot(E.ctx);
+    const int ns = whisper_full_n_segments(wctx);
+    const whisper_token eot = whisper_token_eot(wctx);
     // Not speech (laughing, coughing, breathing) makes Whisper "hear" words (1.61.0; measured on ESC-50 clips, tests/whisper.cpp).
     // What it makes up is unsure (its pieces' average chance under 0.5, where real speech is 0.6-0.9), loops ("a little bit
     // like a little bit like..."), has no letters ("♪"), is flagged as no speech (over 0.5), or is one long "-ly" word
     // ("effortlessly", "consequently") or a lone letter. Those segments are dropped; a word said over and over is kept 3 times.
     char prevKey[600] = "";                     // (the last segment kept, to drop the same sentence again)
     for (int s = 0; s < ns; s++) {
-        const float noSp = whisper_full_get_segment_no_speech_prob(E.ctx, s);
+        const float noSp = whisper_full_get_segment_no_speech_prob(wctx, s);
         WsWord sw[96]; int sn = 0; float sum = 0; int nt2 = 0;
-        const int nt = whisper_full_n_tokens(E.ctx, s);
+        const int nt = whisper_full_n_tokens(wctx, s);
         for (int t = 0; t < nt; t++) {
-            if (whisper_full_get_token_id(E.ctx, s, t) >= eot) continue;   // (special tokens)
-            const char* tt = whisper_full_get_token_text(E.ctx, s, t);
+            if (whisper_full_get_token_id(wctx, s, t) >= eot) continue;   // (special tokens)
+            const char* tt = whisper_full_get_token_text(wctx, s, t);
             if (!tt || !*tt) continue;
-            const whisper_token_data d = whisper_full_get_token_data(E.ctx, s, t);
+            const whisper_token_data d = whisper_full_get_token_data(wctx, s, t);
             sum += d.p; nt2++;
             const bool fresh = tt[0] == ' ' || sn == 0;
             if (fresh) {
@@ -25099,7 +25122,7 @@ static void WsPass(WsEngine& E, const std::vector<float>& a, long long clock0, b
             if (d.p < w.p) w.p = d.p;            // (a word is as sure as its least sure piece)
         }
         const float avgP = nt2 ? sum / nt2 : 0.0f;
-        if (gWsSegDebug) { float mn = 1; for (int i = 0; i < sn; i++) if (sw[i].p < mn) mn = sw[i].p; gWsSegDebug(whisper_full_get_segment_text(E.ctx, s), noSp, avgP, mn, final); }
+        if (gWsSegDebug) { float mn = 1; for (int i = 0; i < sn; i++) if (sw[i].p < mn) mn = sw[i].p; gWsSegDebug(whisper_full_get_segment_text(wctx, s), noSp, avgP, mn, final); }
         char key[96][24]; int letters = 0;      // each word in lower-case letters only (to compare)
         for (int i = 0; i < sn; i++) {
             int k = 0;
@@ -25107,10 +25130,19 @@ static void WsPass(WsEngine& E, const std::vector<float>& a, long long clock0, b
             key[i][k] = 0; letters += k;
         }
         if (!gWsNoFilter) {
-        if (noSp > 0.5f || avgP < (final ? 0.5f : 0.6f) || !letters) continue;   // (quick guesses: a little stricter; the final text follows)
+        if (noSp > 0.5f || avgP < (tr ? 0.35f : final ? 0.5f : 0.6f) || !letters) continue;   // (quick guesses: a little stricter; the final text follows)
         if (final) {                            // made-up sentences over a laugh or a cough: one word Whisper all but guessed,
             float mn = 1; for (int i = 0; i < sn; i++) if (sw[i].p < mn) mn = sw[i].p;   // or "sure" of the words but not that it's speech
-            if (mn < 0.15f || avgP * (1.0f - noSp) < 0.52f) continue;   // (real speech in the tests: the least sure word 0.39+, 0.78+ here)
+            if (mn < (tr ? 0.05f : 0.15f) || avgP * (1.0f - noSp) < (tr ? 0.3f : 0.52f)) continue;   // (real speech in the tests: the least sure word 0.39+, 0.78+ here)
+        }                                       // (2.1.0: translating, Whisper is less sure of its English: lower bars, and its usual inventions below)
+        if (tr) {
+            static const char* const inv[] = { "thank you for watching", "thanks for watching", "subtitles by", "subtitled by", "please subscribe",
+                                               "like and subscribe", "see you in the next video", "translated by", "amaraorg" };
+            char all[600]; size_t al = 0;
+            for (int i = 0; i < sn && al + 26 < sizeof(all); i++) { const size_t l = strlen(key[i]); if (al) all[al++] = ' '; memcpy(all + al, key[i], l); al += l; }
+            all[al] = 0;
+            bool made = false; for (const char* v : inv) if (strstr(all, v)) made = true;
+            if (made) continue;
         }
         if (sn && (sw[0].text[0] == '[' || sw[0].text[0] == '(')) continue;   // "[BLANK_AUDIO]", "(music)"
         if (sn == 1) {                          // one word on its own: a lone "-ly" word, letter, or "I'm" / "You..." / "and" says nothing
@@ -25161,10 +25193,18 @@ static void WsRun(WsEngine* pe)
     whisper_log_set(WsLogQuiet, nullptr);
     whisper_context_params cp = whisper_context_default_params();
     cp.use_gpu = false;
-    E.ctx = whisper_init_from_file_with_params(E.model, cp);
-    if (!E.ctx) {
+    E.ctx = E.useEn || !E.useTr ? whisper_init_from_file_with_params(E.model, cp) : nullptr;
+    E.ctxTr = E.useTr ? whisper_init_from_file_with_params(E.modelTr, cp) : nullptr;   // (2.1.0)
+    if ((E.useEn || !E.useTr) && !E.ctx) { if (E.ctxTr) { whisper_free(E.ctxTr); E.ctxTr = nullptr; }
         static WsResult r; r = WsResult(); r.kind = 2;
         strcpy(r.text, "The speech model couldn't be loaded (the file may be damaged: download it again).");
+        if (E.cb) E.cb(&r, E.user);
+        E.state = 0; E.running = false; return;
+    }
+    if (E.useTr && !E.ctxTr) {
+        if (E.ctx) { whisper_free(E.ctx); E.ctx = nullptr; }
+        static WsResult r; r = WsResult(); r.kind = 2;
+        strcpy(r.text, "The translating model couldn't be loaded (the file may be damaged: download it again).");
         if (E.cb) E.cb(&r, E.user);
         E.state = 0; E.running = false; return;
     }
@@ -25209,18 +25249,21 @@ static void WsRun(WsEngine* pe)
                 if (e2 < low) { low = e2; cut = i + 800; }
             }
             std::vector<float> head(seg.begin(), seg.begin() + cut);
-            WsPass(E, head, segClock, true);
+            if (E.ctx) WsPass(E, E.ctx, head, segClock, true);
+            if (E.ctxTr) WsPass(E, E.ctxTr, head, segClock, true, true);   // (2.1.0: and in English)
             seg.erase(seg.begin(), seg.begin() + cut);
             segClock += 3LL * (long long)cut; sinceMs = 0; loudMs = 200;
         } else if (silentMs >= 600) {            // you stopped: the final text
-            if (loudMs >= 200) WsPass(E, seg, segClock, true);
+            if (loudMs >= 200) { if (E.ctx) WsPass(E, E.ctx, seg, segClock, true); if (E.ctxTr) WsPass(E, E.ctxTr, seg, segClock, true, true); }
             speech = false; preN = 0; E.state = 2;
-        } else if (E.partials.load() && !behind && sinceMs >= 600 && loudMs >= 200) {
-            WsPass(E, seg, segClock, false);     // a quick guess: bleep words are caught while you're still talking
+        } else if (E.ctx && E.partials.load() && !behind && sinceMs >= 600 && loudMs >= 200) {
+            WsPass(E, E.ctx, seg, segClock, false);     // a quick guess: bleep words are caught while you're still talking
             sinceMs = 0;
         }
     }
-    whisper_free(E.ctx); E.ctx = nullptr;
+    if (E.ctx) whisper_free(E.ctx);
+    if (E.ctxTr) whisper_free(E.ctxTr);
+    E.ctx = nullptr; E.ctxTr = nullptr;
     E.state = 0; E.running = false;
 }
 static void WsStart(WsEngine& E, const char* modelPath, WsCallback cb, void* user)
@@ -25263,11 +25306,16 @@ static void WsStop(WsEngine& E)                 // (a pass in progress is stoppe
 // Since 1.58.0 the recognizer is Whisper (whisper.cpp, the core above): much better than Windows' own (1.57.0),
 // which the user found "really bad at recognising what I'm actually saying". Its model is downloaded once.
 struct WsModelDef { const wchar_t* name; const wchar_t* file; const char* sha1; int mb; };
-static const WsModelDef WS_MODELS[3] = {
+static const WsModelDef WS_MODELS[6] = {
     { L"Fast", L"ggml-tiny.en-q5_1.bin",  "3fb92ec865cbbc769f08137f22470d6b66e071b6",  31 },
     { L"Good", L"ggml-base.en-q5_1.bin",  "d26d7ce5a1b6e57bea5d0431b9c20ae49423c94a",  57 },
     { L"Best", L"ggml-small.en-q5_1.bin", "20f54878d608f94e4a8ee3ae56016571d47cba34", 181 },
+    // (2.1.0) the same sizes, every language: only for translating what you say for the TTS voice (3 + gWsTrModel)
+    { L"Fast", L"ggml-tiny-q5_1.bin",     "2827a03e495b1ed3048ef28a6a4620537db4ee51",  31 },
+    { L"Good", L"ggml-base-q5_1.bin",     "a3733eda680ef76256db5fc5dd9de8629e62c5e7",  57 },
+    { L"Best", L"ggml-small-q5_1.bin",    "6fe57ddcfdd1c6b07cdcc73aaf620810ce5fc771", 181 },
 };
+#define WS_MODEL_N 6
 static WsEngine gWs;
 static std::atomic<int> gWsDl{ -1 };            // downloading this model (-1 none)
 static std::atomic<int> gWsDlPct{ 0 };
@@ -25278,7 +25326,7 @@ static void WsModelPath(int m, wchar_t* out, int cap)   // %APPDATA%\LagEffect\M
     lstrcpynW(out, gIni, cap);
     wchar_t* s = wcsrchr(out, L'\\'); if (s) s[1] = 0; else out[0] = 0;
     if (lstrlenW(out) + 8 < cap) lstrcatW(out, L"Models");
-    if (m >= 0 && m < 3 && lstrlenW(out) + lstrlenW(WS_MODELS[m].file) + 2 < cap) { lstrcatW(out, L"\\"); lstrcatW(out, WS_MODELS[m].file); }
+    if (m >= 0 && m < WS_MODEL_N && lstrlenW(out) + lstrlenW(WS_MODELS[m].file) + 2 < cap) { lstrcatW(out, L"\\"); lstrcatW(out, WS_MODELS[m].file); }
 }
 static bool WsModelHave(int m) { wchar_t p[MAX_PATH]; WsModelPath(m, p, MAX_PATH); return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
 static bool WsCpuOk() { return IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */) != FALSE; }
@@ -25366,26 +25414,50 @@ static void SpeechStop()
     WsStop(gWs);
 }
 static void SpeechStatus();
+static bool SpTrNow() { return gLayoutNew && gSpTr && gSpTts; }   // (2.1.0) the TTS voice is on and says it in English
+static bool SpEnNeeded()                        // (2.1.0) something else listens for English (commands, bleep, Morse, captions)
+{
+    return (gSpCmdOn && gVcN > 0) || (gBlOn.load() && gBlWords[0]) || gMoOn.load() || (gFeatCaptions && gCapOn);
+}
+static int WsWantCfg()                          // (2.1.0) which models the engine should have loaded: when it changes, it restarts
+{
+    const bool tr = SpTrNow(), en = !tr || SpEnNeeded();
+    return (en ? 1 : 0) | (tr ? 2 : 0) | (tr ? gSpTrLang << 2 : 0) | (tr ? gWsTrModel << 10 : 0) | (en ? gWsModel << 12 : 0);
+}
+static int gWsCfg = 0;                          // (what it was started with)
 static bool SpeechStart()
 {
     gSpErr[0] = 0;
     if (!WsCpuOk()) { lstrcpyW(gSpErr, L"This PC's processor can't run the speech engine (it needs AVX2: most PCs from 2013 on have it)."); return false; }
     if (gWsBroken) return false;
-    if (!WsModelHave(gWsModel)) {
-        swprintf(gSpErr, 300, L"The speech model (%ls, %d MB) isn't downloaded yet: Model > Download.", WS_MODELS[gWsModel].name, WS_MODELS[gWsModel].mb);
-        if (!gWsAsked && gWsDl.load() < 0) { gWsAsked = true; PostMessageW(gWnd, WM_APP + 23, 0, 0); }   // (once a run: ask to get it)
+    const int cfg = WsWantCfg(); const bool en = cfg & 1, tr = (cfg & 2) != 0;
+    const int tm = 3 + gWsTrModel;
+    for (int k = 0; k < 2; k++) {               // (the English model, the translating one: whichever are needed)
+        const int m = k == 0 ? gWsModel : tm;
+        if (!(k == 0 ? en : tr) || WsModelHave(m)) continue;
+        if (k == 0) swprintf(gSpErr, 300, L"The speech model (%ls, %d MB) isn't downloaded yet: Model > Download.", WS_MODELS[m].name, WS_MODELS[m].mb);
+        else swprintf(gSpErr, 300, L"The translating model (%ls, %d MB) isn't downloaded yet: Model > Download.", WS_MODELS[m].name, WS_MODELS[m].mb);
+        if (!gWsAsked && gWsDl.load() < 0) { gWsAsked = true; PostMessageW(gWnd, WM_APP + 23, (WPARAM)m, 0); }   // (once a run: ask to get it)
         return false;
     }
     wchar_t wp[MAX_PATH]; WsModelPath(gWsModel, wp, MAX_PATH);
     char mp[1024]; WideCharToMultiByte(CP_UTF8, 0, wp, -1, mp, 1024, nullptr, nullptr);
+    WsModelPath(tm, wp, MAX_PATH);
+    WideCharToMultiByte(CP_UTF8, 0, wp, -1, gWs.modelTr, (int)sizeof(gWs.modelTr), nullptr, nullptr);
+    gWs.useEn = en; gWs.useTr = tr;
+    lstrcpynA(gWs.lang, SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].code, (int)sizeof(gWs.lang));
     gSpRead.store(gSpW.load()); gSpStartReq = true; gSpFeed = true; gSpLost = false;
     WsPrompt();
     WsStart(gWs, mp, WsCallbackPost, nullptr);
-    swprintf(gSpEngine, 128, L"Whisper, %ls model", WS_MODELS[gWsModel].name);
+    gWsCfg = cfg;
+    if (tr && en) swprintf(gSpEngine, 128, L"Whisper, %ls model + %ls translating from %ls", WS_MODELS[gWsModel].name, WS_MODELS[tm].name, SP_LANGS[gSpTrLang].name);
+    else if (tr) swprintf(gSpEngine, 128, L"Whisper, %ls model translating from %ls", WS_MODELS[tm].name, SP_LANGS[gSpTrLang].name);
+    else swprintf(gSpEngine, 128, L"Whisper, %ls model", WS_MODELS[gWsModel].name);
     return true;
 }
 static void SpeechApply()                       // start / stop / new phrases after a setting changed
 {
+    if (gWs.running.load() && WsWantCfg() != gWsCfg) SpeechStop();   // (2.1.0: the translating model wanted or not: start afresh)
     if (SpeechWanted() && gRunning) { if (!gWs.running.load()) { if (!SpeechStart()) gSpRetryAt = GetTickCount() + 10000; } else WsPrompt(); }
     else if (gWs.running.load()) SpeechStop();
     SpeechStatus();
@@ -25394,6 +25466,7 @@ static void SpeechTick()                        // every 50 ms (PadTick): keep i
 {
     if (gWs.running.load() && gSpLost.exchange(false)) { SpeechStop(); gSpRetryAt = GetTickCount() + 2000; SpeechStatus(); }   // (fell 32 s behind: start afresh)
     if (gWs.running.load() && (!gRunning || !SpeechWanted())) { SpeechStop(); SpeechStatus(); }
+    if (gWs.running.load() && WsWantCfg() != gWsCfg) { SpeechStop(); gSpRetryAt = 0; SpeechStatus(); }   // (2.1.0: restarts below with the right models)
     if (!gWs.running.load() && gWs.th) WsJoin(gWs);   // (it stopped by itself: a load error)
     if (!gWs.running.load() && SpeechWanted() && gRunning && gWsDl.load() < 0 && (int)(GetTickCount() - gSpRetryAt) >= 0) {
         if (!SpeechStart()) gSpRetryAt = GetTickCount() + 30000;
@@ -25474,6 +25547,14 @@ static void SpeechResult(const WsResult* r)     // WM_APP + 21: what Whisper hea
         gWsBroken = true; SpeechStatus();
         return;
     }
+    if (r->kind == 3) {                         // (2.1.0) translated: only the TTS voice uses it
+        if (!r->text[0] || !gSpTts || !SpTrNow()) return;
+        wchar_t text[1024]; MultiByteToWideChar(CP_UTF8, 0, r->text, -1, text, 1024);
+        lstrcpynW(gSpHeard, text, 400);
+        TtsSay(text);
+        SpeechStatus();
+        return;
+    }
     CapResult(r);                               // live captions (1.60.0): quick guesses and final text
     if (gBlOn.load() && gBlWords[0]) {          // bleep words (quick guesses too, so they're caught while you're still talking)
         for (int i = 0; i < r->n; i++) {
@@ -25495,7 +25576,7 @@ static void SpeechResult(const WsResult* r)     // WM_APP + 21: what Whisper hea
         MultiByteToWideChar(CP_UTF8, 0, r->w[i].text, -1, w.t, 32);
     }
     if (gSpCmdOn && gVcN > 0) { const int c = VcMatch(text); if (c >= 0) VoiceCmdRun(c); }
-    if (gSpTts) TtsSay(text);
+    if (gSpTts && !SpTrNow()) TtsSay(text);     // (2.1.0: translating, the English comes as kind 3)
     if (gMoOn.load()) MoPush(text, r->n > 0 ? (r->w[r->n - 1].b - r->w[0].a) / (double)RATE : 0.0);   // (1.70.0: as long as you took to say it)
     SpeechStatus();
 }
@@ -27924,6 +28005,8 @@ static void SpeechBugInfo(wchar_t* o, int cap)
 {
     BugAdd(o, cap, L"Whisper: model %ls (%ls), CPU %ls, state %d, %u passes, last %u ms, %d threads", WS_MODELS[gWsModel].name,
            WsModelHave(gWsModel) ? L"downloaded" : L"not downloaded", WsCpuOk() ? L"ok" : L"no AVX2", gWs.state.load(), gWs.passes.load(), gWs.lastMs.load(), gWs.threads);
+    if (gSpTr) BugAdd(o, cap, L"Translating for the TTS voice: from %ls, %ls model (%ls)%ls", SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name,
+                      WS_MODELS[3 + gWsTrModel].name, WsModelHave(3 + gWsTrModel) ? L"downloaded" : L"not downloaded", SpTrNow() ? L", on now" : L"");   // (2.1.0)
     BugAdd(o, cap, L"Morse voice: %ls, %ls, %d wpm, %d Hz, %d%%, your voice %ls, fastest %d%% (0 = no limit), %ls, playing at %d%%, %.1f s behind", gMoOn.load() ? L"on" : L"off",
            gMoSound.load() ? L"clicks" : L"beep", gMoWpm.load(), gMoHz.load(), gMoVolPc.load(), gMoMute ? L"muted" : L"heard", gMoMaxPc.load(),
            gMoPlayAll.load() ? L"plays every word" : L"skips when behind", gMoSpeedPc.load(), MoBehindS());
@@ -27940,6 +28023,19 @@ static void WsModelMenu()                       // Model: which (Fast / Good / B
     const bool have = WsModelHave(gWsModel);
     wchar_t dl[80]; swprintf(dl, 80, have ? L"%ls is downloaded" : L"Download %ls now", WS_MODELS[gWsModel].name);
     AppendMenuW(m, MF_STRING | (have || gWsDl.load() >= 0 ? MF_GRAYED : 0), 10, dl);
+    if (gLayoutNew) {                           // (2.1.0) the model that translates for the TTS voice (knows every language)
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Translating for the TTS voice:");
+        for (int i = 0; i < 3; i++) {
+            wchar_t t[140];
+            swprintf(t, 140, L"   %ls (%d MB)%ls%ls", WS_MODELS[3 + i].name, WS_MODELS[3 + i].mb, i == 2 ? L", best for translating" : L"", WsModelHave(3 + i) ? L"   (downloaded)" : L"");
+            AppendMenuW(m, MF_STRING | (i == gWsTrModel ? MF_CHECKED : 0), 20 + i, t);
+        }
+        const bool haveT = WsModelHave(3 + gWsTrModel);
+        wchar_t dt[80]; swprintf(dt, 80, haveT ? L"   %ls (translating) is downloaded" : L"   Download %ls (translating) now", WS_MODELS[3 + gWsTrModel].name);
+        AppendMenuW(m, MF_STRING | (haveT || gWsDl.load() >= 0 ? MF_GRAYED : 0), 23, dt);
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(m, MF_STRING, 11, L"Delete the downloaded models");
     AppendMenuW(m, MF_STRING, 12, L"About the speech engine...");
     RECT r; GetWindowRect(GetDlgItem(gWnd, IDC_SPMODEL), &r);
@@ -27951,16 +28047,21 @@ static void WsModelMenu()                       // Model: which (Fast / Good / B
         if (!WsModelHave(gWsModel)) gWsAsked = false;   // (asks to download it when it's next needed)
         SaveSettings(); SpeechApply();
     } else if (c == 10) WsDownload(gWsModel);
+    else if (c >= 20 && c <= 22 && c - 20 != gWsTrModel) {   // (2.1.0)
+        gWsTrModel = c - 20; gWsBroken = false; gSpRetryAt = 0;
+        if (!WsModelHave(3 + gWsTrModel)) gWsAsked = false;
+        SaveSettings(); SpeechApply();
+    } else if (c == 23) WsDownload(3 + gWsTrModel);
     else if (c == 11) {
         if (MessageBoxW(gWnd, L"Delete the downloaded speech models? (Speech will ask to download one again when it's needed.)", L"Lag Effect - Speech", MB_YESNO | MB_ICONQUESTION) == IDYES) {
             if (gWs.running.load()) SpeechStop();
-            for (int i = 0; i < 3; i++) { wchar_t p[MAX_PATH]; WsModelPath(i, p, MAX_PATH); DeleteFileW(p); }
+            for (int i = 0; i < WS_MODEL_N; i++) { wchar_t p[MAX_PATH]; WsModelPath(i, p, MAX_PATH); DeleteFileW(p); }
             gWsAsked = true; SpeechStatus();
         }
     } else if (c == 12) {
         MessageBoxW(gWnd,
             L"Speech recognition: whisper.cpp (OpenAI's Whisper, run on this PC; nothing you say goes online). Models: Fast = tiny.en, "
-            L"Good = base.en, Best = small.en (5-bit), from huggingface.co/ggerganov/whisper.cpp, checked when downloaded.\n\n"
+            L"Good = base.en, Best = small.en (5-bit); for translating, tiny / base / small (every language), from huggingface.co/ggerganov/whisper.cpp, checked when downloaded.\n\n"
             L"whisper.cpp: MIT License, Copyright (c) 2023-2026 The ggml authors. Whisper models: MIT License, Copyright (c) 2022 OpenAI.\n\n"
             L"Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files "
             L"(the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, "
@@ -27977,6 +28078,7 @@ static void WsModelMenu()                       // Model: which (Fast / Good / B
 static void SpeechSave()                        // (SaveSettings)
 {
     SaveInt(L"speech_model", gWsModel);
+    SaveInt(L"tts_translate", gSpTr); IniSet(L"tts_translate_from", SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name); SaveInt(L"tts_translate_model", gWsTrModel);
     SaveInt(L"voice_commands_on", gSpCmdOn); IniSet(L"voice_commands_prefix", gSpPrefix);
     SaveInt(L"voice_commands", gVcN);
     for (int i = 0; i < VC_MAX; i++) {
@@ -27995,6 +28097,10 @@ static void SpeechLoad()                        // (LoadSettings)
 {
     gSpCmdOn = GetPrivateProfileIntW(L"settings", L"voice_commands_on", 0, gIni) != 0;
     gWsModel = Iclamp(GetPrivateProfileIntW(L"settings", L"speech_model", 1, gIni), 0, 2);
+    gSpTr = GetPrivateProfileIntW(L"settings", L"tts_translate", 0, gIni) != 0;
+    gWsTrModel = Iclamp(GetPrivateProfileIntW(L"settings", L"tts_translate_model", 2, gIni), 0, 2);
+    { wchar_t ln[40]; GetPrivateProfileStringW(L"settings", L"tts_translate_from", L"Danish", ln, 40, gIni);
+      gSpTrLang = 0; for (int i = 0; i < SP_LANG_N; i++) if (!lstrcmpiW(ln, SP_LANGS[i].name)) gSpTrLang = i; }
     GetPrivateProfileStringW(L"settings", L"voice_commands_prefix", L"", gSpPrefix, 32, gIni);
     const int n = Iclamp(GetPrivateProfileIntW(L"settings", L"voice_commands", 0, gIni), 0, VC_MAX);
     gVcN = 0;
@@ -30434,13 +30540,21 @@ static void CreateUI()
         Ctl(L"STATIC", L"ms", 0, 398, 434, 24, 20, -1);
         Ctl(L"STATIC", L"Sound:", 0, 30, 466, 52, 20, IDC_BLSNDLBL);
         Ctl(L"BUTTON", L"Beep  \x25BE", WS_TABSTOP, 84, 460, 446, 28, IDC_BLSOUND);
-        AddSection(14, 502, 532, 44, L"Talk for me");   // (1.70.0: the TTS voice and the Morse voice, one at a time)
+        AddSection(14, 502, 532, gLayoutNew ? 74 : 44, L"Talk for me");   // (1.70.0: the TTS voice and the Morse voice, one at a time; 2.1.0 New: + translating)
         Ctl(L"BUTTON", L"TTS voice", BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, 30, 518, 90, 20, IDC_SPTTS);
         { wchar_t kn[120]; FxKeyButtonText(SLOT_SPTTS, kn, 120); Ctl(L"BUTTON", kn, WS_TABSTOP, 122, 514, 92, 26, IDC_SPTTSKEY); }
         Ctl(L"BUTTON", L"Morse voice", BS_AUTOCHECKBOX | WS_TABSTOP, 228, 518, 104, 20, IDC_MORSEON);
         CheckDlgButton(gWnd, IDC_MORSEON, gMoOn.load() ? BST_CHECKED : BST_UNCHECKED);
         { wchar_t kn[120]; FxKeyButtonText(SLOT_MORSE, kn, 120); Ctl(L"BUTTON", kn, WS_TABSTOP, 334, 514, 92, 26, IDC_MORSEKEY); }
         Ctl(L"BUTTON", L"", WS_TABSTOP, 432, 514, 98, 26, IDC_MORSEOPT);
+        if (gLayoutNew) {                       // (2.1.0) the TTS voice says it in English: speak another language
+            Ctl(L"BUTTON", L"Translate from", BS_AUTOCHECKBOX | WS_TABSTOP, 30, 550, 112, 20, IDC_SPTR);
+            CheckDlgButton(gWnd, IDC_SPTR, gSpTr ? BST_CHECKED : BST_UNCHECKED);
+            Ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 144, 546, 120, 300, IDC_SPTRLANG);
+            for (int i = 0; i < SP_LANG_N; i++) SendDlgItemMessageW(gWnd, IDC_SPTRLANG, CB_ADDSTRING, 0, (LPARAM)SP_LANGS[i].name);
+            SendDlgItemMessageW(gWnd, IDC_SPTRLANG, CB_SETCURSEL, Iclamp(gSpTrLang, 0, SP_LANG_N - 1), 0);
+            Ctl(L"STATIC", L"into English (the TTS voice only)", 0, 272, 550, 258, 20, -1);
+        }
         gBuildSub = -1; gBuildFeat = 0;
         SpCmdList(); BlOutsText(); SpActFill(); BlSoundText(); MoOptText();
     }
@@ -31708,6 +31822,8 @@ static void OnCommand(int id, int code)
         return;
     }
     if (id == IDC_SPTTS)    { if (code == BN_CLICKED) SpTtsSet(Checked(id), false); return; }
+    if (id == IDC_SPTR)     { if (code == BN_CLICKED) { gSpTr = Checked(id); gWsBroken = false; gWsAsked = false; gSpRetryAt = 0; SaveSettings(); SpeechApply(); } return; }   // (2.1.0)
+    if (id == IDC_SPTRLANG) { if (code == CBN_SELCHANGE) { gSpTrLang = Iclamp((int)SendDlgItemMessageW(gWnd, id, CB_GETCURSEL, 0, 0), 0, SP_LANG_N - 1); SaveSettings(); SpeechApply(); } return; }
     if (id == IDC_SPTTSKEY) { if (code == BN_CLICKED) BeginKeyCapture(gFxKeys[SLOT_SPTTS], id); return; }
     if (id == IDC_MORSEON)  { if (code == BN_CLICKED) MoSet(Checked(id), false); return; }   // (1.70.0)
     if (id == IDC_MORSEKEY) { if (code == BN_CLICKED) BeginKeyCapture(gFxKeys[SLOT_MORSE], id); return; }
@@ -32998,17 +33114,21 @@ static LRESULT CALLBACK WndProcInner(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_APP + 21:                           // Mic > Speech: Whisper heard something (lParam: a WsResult to free)
         if (l) { SpeechResult((const WsResult*)l); free((void*)l); }
         return 0;
-    case WM_APP + 23: {                         // Mic > Speech: the model isn't there yet: download it?
-        wchar_t q[300];
-        swprintf(q, 300, L"Speech uses Whisper, which runs on this PC (nothing you say goes online). Its model (%ls, %d MB) needs "
-                         L"downloading once, from Hugging Face.\n\nDownload it now?", WS_MODELS[gWsModel].name, WS_MODELS[gWsModel].mb);
-        if (MessageBoxW(h, q, L"Lag Effect - Speech", MB_YESNO | MB_ICONQUESTION) == IDYES) WsDownload(gWsModel);
+    case WM_APP + 23: {                         // Mic > Speech: the model isn't there yet: download it? (wParam: which, 2.1.0)
+        const int m = Iclamp((int)w, 0, WS_MODEL_N - 1);
+        wchar_t q[400];
+        if (m >= 3) swprintf(q, 400, L"Translating for the TTS voice needs a speech model that knows %ls (%ls, %d MB). It runs on this PC "
+                                     L"(nothing you say goes online) and needs downloading once, from Hugging Face.\n\nDownload it now?",
+                             SP_LANGS[Iclamp(gSpTrLang, 0, SP_LANG_N - 1)].name, WS_MODELS[m].name, WS_MODELS[m].mb);
+        else swprintf(q, 400, L"Speech uses Whisper, which runs on this PC (nothing you say goes online). Its model (%ls, %d MB) needs "
+                              L"downloading once, from Hugging Face.\n\nDownload it now?", WS_MODELS[m].name, WS_MODELS[m].mb);
+        if (MessageBoxW(h, q, L"Lag Effect - Speech", MB_YESNO | MB_ICONQUESTION) == IDYES) WsDownload(m);
         SpeechStatus();
         return 0;
     }
     case WM_APP + 22: {                         // Mic > Speech: a model finished downloading (wParam 1 ok, lParam which)
         const int m = (int)l; gWsDl = -1;
-        if (!w) { wchar_t t[200]; swprintf(t, 200, L"The speech model (%ls) couldn't be downloaded. Check your internet connection and try again (Model > Download).", WS_MODELS[Iclamp(m, 0, 2)].name); MessageBoxW(h, t, L"Lag Effect - Speech", MB_ICONWARNING); }
+        if (!w) { wchar_t t[200]; swprintf(t, 200, L"The speech model (%ls) couldn't be downloaded. Check your internet connection and try again (Model > Download).", WS_MODELS[Iclamp(m, 0, WS_MODEL_N - 1)].name); MessageBoxW(h, t, L"Lag Effect - Speech", MB_ICONWARNING); }
         else { gWsBroken = false; gSpRetryAt = 0; }
         SpeechStatus();
         return 0;

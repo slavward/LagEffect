@@ -37,7 +37,7 @@ jobs:
 
       - name: Download the speech models and check them
         run: |
-          for f in ggml-tiny.en-q5_1.bin ggml-base.en-q5_1.bin ggml-small.en-q5_1.bin; do
+          for f in ggml-tiny.en-q5_1.bin ggml-base.en-q5_1.bin ggml-small.en-q5_1.bin ggml-tiny-q5_1.bin ggml-base-q5_1.bin ggml-small-q5_1.bin; do
             curl -sSfL -o "$RUNNER_TEMP/$f" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$f"
             want=$(grep -o "\"$f\", *\"[0-9a-f]*\"" LagEffect.cpp | grep -o "[0-9a-f]\{40\}")
             got=$(sha1sum "$RUNNER_TEMP/$f" | cut -d' ' -f1)
@@ -63,6 +63,7 @@ jobs:
           NODE_PATH: ${{ runner.temp }}/js/node_modules
           WHISPER_DIR: ${{ runner.temp }}/whisper.cpp
           WHISPER_MODELS: ${{ runner.temp }}/ggml-tiny.en-q5_1.bin ${{ runner.temp }}/ggml-base.en-q5_1.bin
+          WHISPER_TR_MODEL: ${{ runner.temp }}/ggml-base-q5_1.bin
           NOISE_DIR: ${{ runner.temp }}/esc
           MSG: ${{ github.event.head_commit.message || github.event.pull_request.title }}
         run: |
