@@ -3,6 +3,7 @@
 // pieces and joins them back. Built on its own (C++17, which LagEffect.cpp isn't) behind a small C interface.
 // The model: quickmt-en-da (CC BY 4.0), a CTranslate2 model with SentencePiece vocabularies; loaded as 8-bit (int8)
 // so it needs a quarter of the memory and runs faster on the processor.
+#include <cstdint>                              // (before SentencePiece 0.2.0's header, which uses uint32_t without it)
 #include <ctranslate2/translator.h>
 #include <ctranslate2/models/model_reader.h>
 #include <sentencepiece_processor.h>

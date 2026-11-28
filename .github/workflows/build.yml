@@ -65,13 +65,13 @@ jobs:
         run: |
           git clone -q --depth 1 --branch v4.9.1 --recurse-submodules --shallow-submodules https://github.com/OpenNMT/CTranslate2 ct2
           cmake -S ct2 -B ctb -DBUILD_SHARED_LIBS=OFF -DWITH_MKL=OFF -DWITH_RUY=ON -DOPENMP_RUNTIME=NONE -DBUILD_CLI=OFF `
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 *> ctb.log
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" *> ctb.log
           if ($LASTEXITCODE) { Get-Content ctb.log -Tail 80; exit 1 }
           cmake --build ctb --config Release -j 4 *>> ctb.log
           if ($LASTEXITCODE) { Get-Content ctb.log -Tail 120; exit 1 }
           git clone -q --depth 1 --branch v0.2.0 https://github.com/google/sentencepiece spm
           cmake -S spm -B spb -DSPM_ENABLE_SHARED=OFF -DSPM_ENABLE_MSVC_MT_BUILD=ON -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_POLICY_VERSION_MINIMUM=3.5 *> spb.log
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" *> spb.log
           if ($LASTEXITCODE) { Get-Content spb.log -Tail 80; exit 1 }
           cmake --build spb --config Release --target sentencepiece-static -j 4 *>> spb.log
           if ($LASTEXITCODE) { Get-Content spb.log -Tail 120; exit 1 }
